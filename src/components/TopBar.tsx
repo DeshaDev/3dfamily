@@ -2,9 +2,13 @@ import React from 'react';
 
 interface TopBarProps {
   onJumpToExport: () => void;
+  onOpenStoryProductPage?: () => void;
 }
 
-export const TopBar: React.FC<TopBarProps> = ({ onJumpToExport }) => {
+export const TopBar: React.FC<TopBarProps> = ({
+  onJumpToExport,
+  onOpenStoryProductPage,
+}) => {
   return (
     <header className="sticky top-0 z-30 bg-[#F8FAFC]/90 backdrop-blur-md border-b border-slate-200/80">
       <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
@@ -19,6 +23,16 @@ export const TopBar: React.FC<TopBarProps> = ({ onJumpToExport }) => {
           aria-label="التنقل الرئيسي"
           className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600"
         >
+          {onOpenStoryProductPage && (
+            <button
+              type="button"
+              data-testid="switch-to-story-product-btn"
+              onClick={onOpenStoryProductPage}
+              className="text-[#0F766E] font-bold hover:text-[#115E59] transition-colors duration-150 whitespace-nowrap shrink-0 py-1 hover:underline underline-offset-8 decoration-[#0F766E] cursor-pointer"
+            >
+              حكاية ولعبة لطفلك
+            </button>
+          )}
           <a
             href="#sami-studio"
             className="text-[#C82333] font-bold hover:text-[#991B28] transition-colors duration-150 whitespace-nowrap shrink-0 py-1 hover:underline underline-offset-8 decoration-[#C82333]"

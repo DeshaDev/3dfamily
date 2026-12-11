@@ -16,6 +16,22 @@ import { CharacterLightbox } from './components/CharacterLightbox';
 import { NanoBananaStudio, type SavedGenerationItem } from './components/NanoBananaStudio';
 import { FamilySheetComposer } from './components/FamilySheetComposer';
 import { StyleGuideSection } from './components/StyleGuideSection';
+import { StoryProductPage } from './components/story-product/StoryProductPage';
+
+type AppPageId = 'story-product' | 'studio';
+
+function readInitialRoute(): { page: AppPageId; expId: string | null } {
+  if (typeof window === 'undefined') {
+    return { page: 'story-product', expId: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const pageParam = params.get('page');
+  const expId = params.get('exp');
+  if (pageParam === 'studio') {
+    return { page: 'studio', expId: null };
+  }
+  return { page: 'story-product', expId };
+}
 
 const STORAGE_HISTORY_KEY = 'otsimo_arabic_nb3_history_v1';
 
@@ -31,6 +47,9 @@ function loadInitialHistory(): SavedGenerationItem[] {
 }
 
 export default function App() {
+  const [route, setRoute] = useState<{ page: AppPageId; expId: string | null }>(() =>
+    readInitialRoute(),
+  );
   const [inspectedCharacter, setInspectedCharacter] = useState<CharacterProfile | null>(null);
   const [studioTarget, setStudioTarget] = useState<GenerationTargetId>('sami');
   const [launchGameRequest, setLaunchGameRequest] = useState<{
@@ -42,6 +61,23 @@ export default function App() {
   const [savedHistory, setSavedHistory] = useState<SavedGenerationItem[]>(() =>
     loadInitialHistory(),
   );
+
+  useEffect(() => {
+    const onPopState = () => setRoute(readInitialRoute());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigateToPage = (page: AppPageId) => {
+    const nextUrl = page === 'studio' ? '/?page=studio' : '/?page=story-product';
+    try {
+      window.history.pushState(null, '', nextUrl);
+    } catch {
+      // Ignore history push issues
+    }
+    setRoute({ page, expId: null });
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
 
   useEffect(() => {
     try {
@@ -97,9 +133,21 @@ export default function App() {
     scrollToSection('play-game');
   };
 
+  if (route.page === 'story-product') {
+    return (
+      <StoryProductPage
+        initialExperienceId={route.expId}
+        onOpenStudioPage={() => navigateToPage('studio')}
+      />
+    );
+  }
+
   return (
     <div id="top" className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0F172A]">
-      <TopBar onJumpToExport={() => scrollToSection('family-sheet')} />
+      <TopBar
+        onJumpToExport={() => scrollToSection('family-sheet')}
+        onOpenStoryProductPage={() => navigateToPage('story-product')}
+      />
 
       <main className="flex-1">
         <SamiShowcaseSection
