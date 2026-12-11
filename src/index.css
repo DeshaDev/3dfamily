@@ -1,0 +1,126 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Cairo', system-ui, -apple-system, sans-serif;
+    --font-body: 'Tajawal', system-ui, -apple-system, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html {
+    font-family: var(--font-body);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-code {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes otsimo-idle {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-3px); }
+}
+
+@keyframes otsimo-walk {
+  0%, 100% { transform: translateY(0px) rotate(0deg); }
+  25% { transform: translateY(-7px) rotate(-2.5deg); }
+  75% { transform: translateY(-7px) rotate(2.5deg); }
+}
+
+@keyframes otsimo-wave {
+  0%, 100% { transform: rotate(0deg) scale(1); }
+  20% { transform: rotate(-6deg) translateY(-4px) scale(1.03); }
+  45% { transform: rotate(6deg) translateY(-6px) scale(1.03); }
+  70% { transform: rotate(-5deg) translateY(-3px) scale(1.02); }
+}
+
+@keyframes otsimo-jump {
+  0%, 100% { transform: translateY(0px) scale(1, 1); }
+  15% { transform: translateY(4px) scale(1.05, 0.94); }
+  48% { transform: translateY(-36px) scale(0.96, 1.05); }
+  80% { transform: translateY(2px) scale(1.04, 0.96); }
+}
+
+@keyframes otsimo-dance {
+  0%, 100% { transform: translateX(0px) rotate(0deg); }
+  25% { transform: translateX(-6px) translateY(-5px) rotate(-5deg); }
+  50% { transform: translateX(0px) translateY(0px) rotate(0deg); }
+  75% { transform: translateX(6px) translateY(-5px) rotate(5deg); }
+}
+
+@keyframes otsimo-cheer {
+  0%, 100% { transform: translateY(0px) scale(1); }
+  30% { transform: translateY(-16px) scale(1.06); }
+  55% { transform: translateY(-6px) scale(1.02); }
+  78% { transform: translateY(-14px) scale(1.05); }
+}
+
+@keyframes otsimo-talk {
+  0%, 100% { transform: translateY(0px) scale(1); }
+  35% { transform: translateY(-4px) scale(1.025); }
+  70% { transform: translateY(-1px) scale(0.995); }
+}
+
+@keyframes soundbar-pulse {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+
+.char-anim-idle {
+  animation: otsimo-idle 3.4s ease-in-out infinite;
+}
+
+.char-anim-walk {
+  animation: otsimo-walk 0.36s ease-in-out infinite;
+}
+
+.char-anim-wave {
+  animation: otsimo-wave 0.75s cubic-bezier(0.16, 1, 0.3, 1) 2;
+}
+
+.char-anim-jump {
+  animation: otsimo-jump 0.68s cubic-bezier(0.16, 1, 0.3, 1) 1;
+}
+
+.char-anim-dance {
+  animation: otsimo-dance 0.65s ease-in-out 3;
+}
+
+.char-anim-cheer {
+  animation: otsimo-cheer 0.72s cubic-bezier(0.16, 1, 0.3, 1) 2;
+}
+
+.char-anim-talk {
+  animation: otsimo-talk 0.42s ease-in-out infinite;
+}
+
+.soundbar-1 {
+  animation: soundbar-pulse 0.45s ease-in-out infinite;
+}
+.soundbar-2 {
+  animation: soundbar-pulse 0.45s ease-in-out 0.14s infinite;
+}
+.soundbar-3 {
+  animation: soundbar-pulse 0.45s ease-in-out 0.28s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
