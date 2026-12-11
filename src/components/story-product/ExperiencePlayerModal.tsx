@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -7,29 +7,33 @@ import {
   Check,
   Copy,
   Gamepad2,
+  ImagePlus,
+  Info,
+  Loader2,
   Sparkles,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import {
-  buildPersonalizedStory,
+  getCurrencyById,
   getProductById,
   getRecommendedNextProducts,
   type ProductTemplateId,
   type PurchasedExperience,
 } from '../../lib/storyProductEngine';
-import { PRODUCT_COVER_IMAGES } from '../../data/storyProductAssets';
+import { getStoryPageSceneUrl } from '../../data/storyProductAssets';
 import { EducationalMiniGames } from './EducationalMiniGames';
 
 interface ExperiencePlayerModalProps {
   experience: PurchasedExperience;
   allPurchasedProductIds: readonly ProductTemplateId[];
   remainingCredits: number;
+  geminiConfigured: boolean;
   onClose: () => void;
-  onUpdateExperience: (updated: PurchasedExperience) => void;
+  onExperienceUpdated: (updated: PurchasedExperience) => void;
   onStartNextTopic: (productId: ProductTemplateId, customGoal?: string) => void;
-  onUnlockGameUpgrade: (experienceId: string) => void;
+  onUnlockGameUpgrade: (experience: PurchasedExperience) => Promise<void>;
 }
 
 type PlayerTab = 'story' | 'game' | 'summary';
@@ -38,78 +42,230 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
   experience,
   allPurchasedProductIds,
   remainingCredits,
+  geminiConfigured,
   onClose,
-  onUpdateExperience,
+  onExperienceUpdated,
   onStartNextTopic,
   onUnlockGameUpgrade,
 }) => {
   const [activeTab, setActiveTab] = useState<PlayerTab>('story');
   const [pageIndex, setPageIndex] = useState(0);
-  const [isSpeaking, setIsSpeaking] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
 
+  // Saved studio Arabic narration audio state
+  const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
+  const [isPlayingAudio, setIsPlayingAudio] = useState(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+
+  // Child-in-scene AI illustration generation state
+  const [isGeneratingScene, setIsGeneratingScene] = useState(false);
+  const [sceneError, setSceneError] = useState<string | null>(null);
+  const [isUpgradingGame, setIsUpgradingGame] = useState(false);
+
   const product = getProductById(experience.productId);
-  const coverUrl = PRODUCT_COVER_IMAGES[experience.productId];
-  const pages = buildPersonalizedStory(
+  const currency = getCurrencyById(experience.currency);
+  const pages = experience.storyPages;
+  const rawPage = pages[pageIndex] ?? pages[0];
+
+  // Dynamically reflect chosen Page 3 branch on Page 4
+  const page3 = pages[2];
+  const chosenChoiceObj =
+    experience.chosenStoryBranch && page3?.choices
+      ? page3.choices.find((c) => c.id === experience.chosenStoryBranch)
+      : undefined;
+
+  const currentPageBodyAr =
+    rawPage.pageNumber === 4 && chosenChoiceObj?.branchEndingAr
+      ? `${chosenChoiceObj.branchEndingAr} ${rawPage.bodyAr.split('. ').slice(1).join('. ') || ''}`.trim()
+      : rawPage.bodyAr;
+
+  const pageKey = String(rawPage.pageNumber);
+  const hasCustomChildScene = Boolean(experience.pageSceneUrls?.[pageKey]);
+  const currentSceneUrl = getStoryPageSceneUrl(
     experience.productId,
-    experience.child,
-    experience.learningGoalAr,
-    experience.chosenStoryBranch,
+    rawPage.pageNumber,
+    experience.pageSceneUrls,
   );
-  const currentPage = pages[pageIndex] ?? pages[0];
+  const savedAudioUrl = experience.pageAudioUrls?.[pageKey];
 
   const recommendations = getRecommendedNextProducts(
     experience.productId,
     allPurchasedProductIds,
+    {
+      childAge: experience.child.age,
+      gameScore: experience.gameScore,
+      gameMaxScore: experience.gameMaxScore,
+    },
   );
 
-  const stopNarration = () => {
+  const stopAudio = () => {
+    if (audioElRef.current) {
+      audioElRef.current.pause();
+      audioElRef.current.currentTime = 0;
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
-    setIsSpeaking(false);
+    setIsPlayingAudio(false);
   };
 
   useEffect(() => {
-    return () => stopNarration();
+    return () => stopAudio();
   }, []);
 
-  const toggleNarration = () => {
-    if (isSpeaking) {
-      stopNarration();
+  useEffect(() => {
+    stopAudio();
+    setAudioError(null);
+    setSceneError(null);
+  }, [pageIndex, activeTab]);
+
+  const persistProgress = async (patch: {
+    completedStory?: boolean;
+    completedGame?: boolean;
+    gameScore?: number;
+    gameMaxScore?: number;
+    chosenStoryBranch?: 'a' | 'b';
+  }) => {
+    // Optimistically update UI, then persist to SQLite on server
+    onExperienceUpdated({ ...experience, ...patch });
+    try {
+      const res = await fetch(`/api/experiences/${encodeURIComponent(experience.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: experience.accessToken, ...patch }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { experience?: PurchasedExperience };
+        if (data.experience) onExperienceUpdated(data.experience);
+      }
+    } catch {
+      // Non-fatal network error
+    }
+  };
+
+  const playUrlInAudioElement = (url: string) => {
+    stopAudio();
+    const audio = new Audio(url);
+    audioElRef.current = audio;
+    audio.onended = () => setIsPlayingAudio(false);
+    audio.onerror = () => {
+      setIsPlayingAudio(false);
+      setAudioError('تعذّر تشغيل التسجيل الصوتي المحفوظ.');
+    };
+    setIsPlayingAudio(true);
+    audio.play().catch(() => {
+      setIsPlayingAudio(false);
+      setAudioError('انقر مرة أخرى لتشغيل الصوت في المتصفح.');
+    });
+  };
+
+  const handleToggleStudioAudio = async () => {
+    if (isPlayingAudio) {
+      stopAudio();
       return;
     }
+    setAudioError(null);
+
+    if (savedAudioUrl) {
+      playUrlInAudioElement(savedAudioUrl);
+      return;
+    }
+
+    setIsGeneratingAudio(true);
+    try {
+      const res = await fetch(`/api/experiences/${encodeURIComponent(experience.id)}/audio`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: experience.accessToken,
+          pageNumber: rawPage.pageNumber,
+          textOverride: `${rawPage.headingAr}. ${currentPageBodyAr}`,
+        }),
+      });
+      const data = (await res.json()) as {
+        audioUrl?: string;
+        experience?: PurchasedExperience;
+        error?: string;
+      };
+      if (!res.ok || !data.audioUrl) {
+        setAudioError(data.error ?? 'تعذّر توليد التسجيل الصوتي العربي حالياً.');
+        return;
+      }
+      if (data.experience) {
+        onExperienceUpdated(data.experience);
+      }
+      playUrlInAudioElement(data.audioUrl);
+    } catch {
+      setAudioError('تعذّر الاتصال بالخادم لتوليد التسجيل الصوتي.');
+    } finally {
+      setIsGeneratingAudio(false);
+    }
+  };
+
+  const handleFallbackBrowserVoice = () => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(
-      `${currentPage.headingAr}. ${currentPage.bodyAr}`,
-    );
+    stopAudio();
+    const utterance = new SpeechSynthesisUtterance(`${rawPage.headingAr}. ${currentPageBodyAr}`);
     utterance.lang = 'ar-SA';
     utterance.rate = 0.96;
     const arVoice = window.speechSynthesis
       .getVoices()
       .find((v) => v.lang.toLowerCase().startsWith('ar'));
     if (arVoice) utterance.voice = arVoice;
-    utterance.onend = () => setIsSpeaking(false);
-    utterance.onerror = () => setIsSpeaking(false);
-    setIsSpeaking(true);
+    utterance.onend = () => setIsPlayingAudio(false);
+    utterance.onerror = () => setIsPlayingAudio(false);
+    setIsPlayingAudio(true);
     window.speechSynthesis.speak(utterance);
   };
 
+  const handleGenerateChildInScene = async () => {
+    setSceneError(null);
+    setIsGeneratingScene(true);
+    try {
+      const res = await fetch(
+        `/api/experiences/${encodeURIComponent(experience.id)}/generate-scene`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            token: experience.accessToken,
+            pageNumber: rawPage.pageNumber,
+          }),
+        },
+      );
+      const data = (await res.json()) as {
+        sceneUrl?: string;
+        experience?: PurchasedExperience;
+        error?: string;
+      };
+      if (!res.ok || !data.sceneUrl) {
+        setSceneError(
+          data.error ??
+            'تعذّر دمج شخصية الطفل في هذا المشهد حالياً. تأكد من تفعيل Gemini API في Settings > Secrets.',
+        );
+        return;
+      }
+      if (data.experience) {
+        onExperienceUpdated(data.experience);
+      }
+    } catch {
+      setSceneError('تعذّر الاتصال بالخادم لتوليد المشهد.');
+    } finally {
+      setIsGeneratingScene(false);
+    }
+  };
+
   const handleNextPage = () => {
-    stopNarration();
+    stopAudio();
     if (pageIndex < pages.length - 1) {
       setPageIndex((i) => i + 1);
     } else {
       if (!experience.completedStory) {
-        onUpdateExperience({ ...experience, completedStory: true });
+        void persistProgress({ completedStory: true });
       }
       setActiveTab(experience.includesGame ? 'game' : 'summary');
     }
-  };
-
-  const handleSelectBranch = (branchId: 'a' | 'b') => {
-    onUpdateExperience({ ...experience, chosenStoryBranch: branchId });
   };
 
   const handleCopyShareLink = async () => {
@@ -119,13 +275,14 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
         : experience.shareUrlPath;
     try {
       await navigator.clipboard.writeText(fullUrl);
-      setCopiedLink(true);
-      window.setTimeout(() => setCopiedLink(false), 2200);
     } catch {
-      setCopiedLink(true);
-      window.setTimeout(() => setCopiedLink(false), 2200);
+      // Clipboard fallback
     }
+    setCopiedLink(true);
+    window.setTimeout(() => setCopiedLink(false), 2200);
   };
+
+  const childPortraitUrl = experience.child.character25dUrl || experience.child.avatarUrl;
 
   return (
     <div
@@ -140,15 +297,20 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
         <div className="px-5 py-4 bg-white border-b border-stone-200/80 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <img
-              src={experience.child.avatarUrl}
+              src={childPortraitUrl}
               alt={experience.child.name}
               referrerPolicy="no-referrer"
               className="w-11 h-11 rounded-full object-contain bg-stone-50 border border-stone-200 shrink-0"
             />
             <div className="min-w-0">
               <p className="text-xs text-stone-500">
-                {product.codeAr} · {product.categoryAr} · رقم التجربة{' '}
-                <span className="font-mono-code tabular-nums">{experience.id}</span>
+                {experience.isCustomPersonalized ? 'تجربة مخصّصة لهدفك' : product.categoryAr} · رقم
+                التجربة <span className="font-mono-code tabular-nums">{experience.id}</span> ·{' '}
+                {experience.paymentStatus === 'paid'
+                  ? 'مدفوعة'
+                  : experience.paymentStatus === 'credit_redeemed'
+                    ? 'من الرصيد المسبق'
+                    : 'نسخة معاينة'}
               </p>
               <h2 className="font-display text-lg font-bold text-slate-950 truncate">
                 {experience.titleAr}
@@ -159,13 +321,14 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              data-testid="copy-share-link-btn"
               onClick={handleCopyShareLink}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-stone-100 hover:bg-stone-200/80 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
             >
               {copiedLink ? (
                 <>
                   <Check className="w-3.5 h-3.5 text-[#0F766E]" aria-hidden="true" />
-                  <span>تم نسخ الرابط الخاص</span>
+                  <span>تم نسخ رابط الأجهزة</span>
                 </>
               ) : (
                 <>
@@ -178,7 +341,7 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
             <button
               type="button"
               onClick={() => {
-                stopNarration();
+                stopAudio();
                 onClose();
               }}
               aria-label="إغلاق التجربة"
@@ -191,16 +354,17 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
 
         {/* 3-Part Experience Stepper Tabs */}
         <div className="px-5 py-3 bg-white/80 border-b border-stone-200/70 flex flex-wrap items-center justify-between gap-3">
-          <div role="tablist" aria-label="أقسام التجربة" className="inline-flex p-1 bg-stone-100 rounded-xl gap-1">
+          <div
+            role="tablist"
+            aria-label="أقسام التجربة"
+            className="inline-flex flex-wrap max-w-full p-1 bg-stone-100 rounded-xl gap-1"
+          >
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'story'}
-              onClick={() => {
-                stopNarration();
-                setActiveTab('story');
-              }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+              onClick={() => setActiveTab('story')}
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'story'
                   ? 'bg-white text-slate-950 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -214,11 +378,8 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
               type="button"
               role="tab"
               aria-selected={activeTab === 'game'}
-              onClick={() => {
-                stopNarration();
-                setActiveTab('game');
-              }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+              onClick={() => setActiveTab('game')}
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'game'
                   ? 'bg-white text-slate-950 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -232,18 +393,15 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
               type="button"
               role="tab"
               aria-selected={activeTab === 'summary'}
-              onClick={() => {
-                stopNarration();
-                setActiveTab('summary');
-              }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+              onClick={() => setActiveTab('summary')}
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                 activeTab === 'summary'
                   ? 'bg-white text-slate-950 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Award className="w-4 h-4 text-[#C88A2B]" aria-hidden="true" />
-              <span>٣. ملخص ولي الأمر</span>
+              <span>٣. ملخص ودليل ولي الأمر</span>
             </button>
           </div>
 
@@ -256,49 +414,107 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
         {/* Body */}
         <div className="p-5 sm:p-7 overflow-y-auto flex-1 space-y-6">
           {activeTab === 'story' && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-              {/* Visual Spread */}
-              <div className="lg:col-span-5 relative rounded-2xl overflow-hidden border border-stone-200 bg-white min-h-[260px]">
-                <img
-                  src={coverUrl}
-                  alt={experience.titleAr}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-slate-950/65 via-transparent to-transparent" />
-                <div className="absolute bottom-3 right-3 left-3 flex items-end justify-between gap-3">
-                  <div className="text-white">
-                    <p className="text-xs opacity-85">
-                      صفحة {currentPage.pageNumber} من {pages.length}
-                    </p>
-                    <p className="font-display text-sm font-bold leading-snug">
-                      بطل المغامرة: {experience.child.name}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              {/* Visual Spread — Distinct Scene Per Page + Optional Real AI Child-in-Scene Integration */}
+              <div className="lg:col-span-5 space-y-3">
+                <div className="relative aspect-[4/3] rounded-2xl overflow-hidden border border-stone-200 bg-white">
+                  <img
+                    data-testid="story-page-scene-img"
+                    src={currentSceneUrl}
+                    alt={`مشهد الصفحة ${rawPage.pageNumber}: ${rawPage.headingAr}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-slate-950/70 via-transparent to-transparent" />
+                  <div className="absolute bottom-3 right-3 left-3 flex items-end justify-between gap-3">
+                    <div className="text-white">
+                      <p className="text-[11px] opacity-90">
+                        مشهد الصفحة {rawPage.pageNumber} من {pages.length} ·{' '}
+                        {hasCustomChildScene
+                          ? `مدمجة فيه شخصية ${experience.child.name}`
+                          : 'مشهد مصوّر للقصة'}
+                      </p>
+                      <p className="font-display text-sm font-bold leading-snug">
+                        {rawPage.headingAr}
+                      </p>
+                    </div>
+                    {!hasCustomChildScene && (
+                      <div className="w-14 h-14 rounded-xl bg-white/95 p-1 shadow-md shrink-0 overflow-hidden">
+                        <img
+                          src={childPortraitUrl}
+                          alt={experience.child.name}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-contain"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Honest Child-in-Scene AI Generation Action */}
+                <div className="p-3 bg-white border border-stone-200/90 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs text-slate-600">
+                      {hasCustomChildScene
+                        ? `تم رسم هذا المشهد بدمج شخصية ${experience.child.name} وحفظه في التجربة.`
+                        : `هل تريد رسم مشهد الصفحة ${rawPage.pageNumber} مع دمج شخصية ${experience.child.name} داخل المشهد فعلياً؟`}
                     </p>
                   </div>
-                  <div className="w-16 h-16 rounded-xl bg-white/95 p-1 shadow-md shrink-0 overflow-hidden">
-                    <img
-                      src={experience.child.avatarUrl}
-                      alt={experience.child.name}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-contain"
-                    />
-                  </div>
+                  <button
+                    type="button"
+                    disabled={isGeneratingScene || !geminiConfigured}
+                    onClick={handleGenerateChildInScene}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0F766E] bg-[#0F766E]/8 hover:bg-[#0F766E]/15 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                  >
+                    {isGeneratingScene ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        <span>جارٍ رسم المشهد بشخصية {experience.child.name}...</span>
+                      </>
+                    ) : (
+                      <>
+                        <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>
+                          {hasCustomChildScene
+                            ? `إعادة رسم مشهد الصفحة ${rawPage.pageNumber} بشخصية ${experience.child.name}`
+                            : `ارسم هذا المشهد وادمج شخصية ${experience.child.name} داخله`}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                  {!geminiConfigured && (
+                    <p className="text-[11px] text-stone-500">
+                      توليد المشاهد المدمجة بالشخصية يتطلب تفعيل Gemini API في Settings &gt; Secrets.
+                    </p>
+                  )}
+                  {sceneError && (
+                    <p role="alert" className="text-[11px] text-red-700 font-medium">
+                      {sceneError}
+                    </p>
+                  )}
                 </div>
               </div>
 
-              {/* Story Text & Branching Choice */}
+              {/* Child-Facing Story Text & Branching Choice (ZERO author/parent notes shown to the child!) */}
               <div className="lg:col-span-7 bg-white border border-stone-200 rounded-2xl p-6 flex flex-col justify-between gap-5">
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <span className="text-xs font-medium text-stone-500">
-                      الصفحة {currentPage.pageNumber} / {pages.length}
+                      الصفحة {rawPage.pageNumber} من {pages.length}
                     </span>
+
                     <button
                       type="button"
-                      onClick={toggleNarration}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0F766E] bg-[#0F766E]/8 hover:bg-[#0F766E]/15 rounded-lg transition-colors cursor-pointer"
+                      disabled={isGeneratingAudio}
+                      onClick={handleToggleStudioAudio}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0F766E] bg-[#0F766E]/8 hover:bg-[#0F766E]/15 disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
                     >
-                      {isSpeaking ? (
+                      {isGeneratingAudio ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                          <span>جارٍ تجهيز الصوت العربي وحفظه...</span>
+                        </>
+                      ) : isPlayingAudio ? (
                         <>
                           <VolumeX className="w-4 h-4" aria-hidden="true" />
                           <span>إيقاف القراءة</span>
@@ -306,30 +522,52 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
                       ) : (
                         <>
                           <Volume2 className="w-4 h-4" aria-hidden="true" />
-                          <span>استمع للصفحة</span>
+                          <span>
+                            {savedAudioUrl
+                              ? 'استمع بالتسجيل العربي المحفوظ'
+                              : 'استمع بصوت الراوي العربي'}
+                          </span>
                         </>
                       )}
                     </button>
                   </div>
 
+                  {audioError && (
+                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                      <span>{audioError}</span>
+                      <button
+                        type="button"
+                        onClick={handleFallbackBrowserVoice}
+                        className="underline font-semibold text-amber-900 cursor-pointer"
+                      >
+                        جرّب صوت المتصفح مؤقتاً
+                      </button>
+                    </div>
+                  )}
+
                   <h3 className="font-display text-2xl font-extrabold text-slate-950 leading-snug">
-                    {currentPage.headingAr}
+                    {rawPage.headingAr}
                   </h3>
 
-                  <p className="text-base text-slate-700 leading-[1.9]">{currentPage.bodyAr}</p>
+                  <p
+                    data-testid="child-story-body"
+                    className="text-base text-slate-700 leading-[1.95]"
+                  >
+                    {currentPageBodyAr}
+                  </p>
 
-                  {currentPage.choices && (
+                  {rawPage.choices && (
                     <div className="pt-2 space-y-2.5">
                       <p className="text-xs font-semibold text-stone-500">
                         اختر قرار {experience.child.name} لتحديد نهاية الحكاية:
                       </p>
-                      {currentPage.choices.map((choice) => {
+                      {rawPage.choices.map((choice) => {
                         const isChosen = experience.chosenStoryBranch === choice.id;
                         return (
                           <button
                             key={choice.id}
                             type="button"
-                            onClick={() => handleSelectBranch(choice.id)}
+                            onClick={() => void persistProgress({ chosenStoryBranch: choice.id })}
                             className={`w-full text-right p-3.5 rounded-xl border text-sm font-semibold transition-all cursor-pointer ${
                               isChosen
                                 ? 'bg-[#0F766E]/8 border-[#0F766E] text-slate-950'
@@ -347,20 +585,14 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
                       })}
                     </div>
                   )}
-
-                  <p className="text-xs text-stone-500 pt-2 border-t border-stone-100">
-                    {currentPage.narratorNoteAr}
-                  </p>
                 </div>
 
-                <div className="flex items-center justify-between gap-3 pt-3 border-t border-stone-100">
+                {/* Page indicators + Navigation */}
+                <div className="flex items-center justify-between gap-3 pt-4 border-t border-stone-100">
                   <button
                     type="button"
                     disabled={pageIndex === 0}
-                    onClick={() => {
-                      stopNarration();
-                      setPageIndex((i) => Math.max(0, i - 1));
-                    }}
+                    onClick={() => setPageIndex((i) => Math.max(0, i - 1))}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-semibold text-slate-700 bg-stone-100 hover:bg-stone-200/80 disabled:opacity-40 rounded-lg cursor-pointer"
                   >
                     <ArrowRight className="w-4 h-4" aria-hidden="true" />
@@ -394,9 +626,10 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
                   <EducationalMiniGames
                     product={product}
                     child={experience.child}
+                    customScenarios={experience.customScenarios}
+                    assessmentDisclaimerAr={experience.parentSummary.assessmentDisclaimerAr}
                     onComplete={(score, maxScore) => {
-                      onUpdateExperience({
-                        ...experience,
+                      void persistProgress({
                         completedStory: true,
                         completedGame: true,
                         gameScore: score,
@@ -424,14 +657,28 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
                     هذه النسخة تشمل القصة المخصصة فقط
                   </h3>
                   <p className="text-sm text-slate-600 leading-relaxed">
-                    يمكنك ترقية هذه التجربة بإضافة اللعبة التعليمية التفاعلية ({product.gameSummaryAr}) مقابل فارق بسيط لمرة واحدة ($4.00).
+                    يمكنك إضافة اللعبة التعليمية التفاعلية المرتبطة بهذه التجربة مقابل{' '}
+                    <span dir="ltr" className="inline-block font-bold text-slate-900">
+                      {currency.upgradeGamePrice.formattedAr}
+                    </span>{' '}
+                    لمرة واحدة.
                   </p>
                   <button
                     type="button"
-                    onClick={() => onUnlockGameUpgrade(experience.id)}
-                    className="px-5 py-2.5 text-sm font-display font-bold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-xl cursor-pointer"
+                    disabled={isUpgradingGame}
+                    onClick={async () => {
+                      setIsUpgradingGame(true);
+                      try {
+                        await onUnlockGameUpgrade(experience);
+                      } finally {
+                        setIsUpgradingGame(false);
+                      }
+                    }}
+                    className="px-5 py-2.5 text-sm font-display font-bold text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 rounded-xl cursor-pointer"
                   >
-                    أضف اللعبة التعليمية لهذه التجربة ($4.00)
+                    {isUpgradingGame
+                      ? 'جارٍ فتح اللعبة...'
+                      : `أضف اللعبة التعليمية (${currency.upgradeGamePrice.formattedAr})`}
                   </button>
                 </div>
               )}
@@ -441,10 +688,10 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
           {activeTab === 'summary' && (
             <div className="space-y-6" data-testid="parent-summary-view">
               {/* Completion Certificate + Parent Brief */}
-              <div className="bg-white border border-stone-200 rounded-2xl p-6 grid grid-cols-1 md:grid-cols-12 gap-6 items-center">
+              <div className="bg-white border border-stone-200 rounded-2xl p-6 grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
                 <div className="md:col-span-4 text-center space-y-2.5 p-4 bg-[#FAF9F6] rounded-xl border border-stone-200/70">
                   <img
-                    src={experience.child.avatarUrl}
+                    src={childPortraitUrl}
                     alt={experience.child.name}
                     referrerPolicy="no-referrer"
                     className="w-24 h-24 mx-auto object-contain rounded-xl bg-white p-1 border border-stone-200"
@@ -454,42 +701,65 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
                   </p>
                   <p className="text-xs text-stone-600">
                     {experience.completedGame && experience.gameMaxScore
-                      ? `نتيجة اللعبة التعليمية: ${experience.gameScore} من ${experience.gameMaxScore}`
+                      ? `إجابات مواقف النشاط: ${experience.gameScore} من ${experience.gameMaxScore}`
                       : 'أتممت قراءة المغامرة بنجاح'}
                   </p>
                 </div>
 
                 <div className="md:col-span-8 space-y-4">
                   <div>
-                    <p className="text-xs font-semibold text-[#0F766E]">ملخص ولي الأمر</p>
+                    <p className="text-xs font-semibold text-[#0F766E]">
+                      قسم مخصّص لولي الأمر فقط
+                    </p>
                     <h3 className="font-display text-xl font-bold text-slate-950 mt-0.5">
-                      ما الذي تناولته تجربة «{experience.titleAr}»؟
+                      ملخص تجربة «{experience.titleAr}»
                     </h3>
                   </div>
 
                   <p className="text-sm text-slate-700 leading-relaxed">
-                    <strong>الهدف التعليمي:</strong> {experience.learningGoalAr}. {product.outcomeAr}
+                    <strong>الهدف التربوي:</strong> {experience.learningGoalAr}.{' '}
+                    {experience.parentSummary.summaryAr}
                   </p>
+
+                  {/* Honest Pedagogical Disclaimer */}
+                  <div className="p-3.5 bg-[#FAF9F6] border border-stone-200/90 rounded-xl flex items-start gap-2.5 text-xs text-slate-600 leading-relaxed">
+                    <Info className="w-4 h-4 text-[#0F766E] shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{experience.parentSummary.assessmentDisclaimerAr}</span>
+                  </div>
 
                   <div className="space-y-2 pt-2 border-t border-stone-100">
                     <p className="text-xs font-bold text-slate-800">
-                      اقتراحان لتثبيت الفكرة في البيت اليوم:
+                      اقتراحات عملية للحوار في البيت اليوم:
                     </p>
                     <ul className="space-y-1.5 text-sm text-slate-600 list-disc pr-5">
-                      {product.parentDinnerPromptsAr.map((tip) => (
+                      {experience.parentSummary.dinnerPromptsAr.map((tip) => (
                         <li key={tip}>{tip}</li>
                       ))}
                     </ul>
                   </div>
+
+                  {/* Author / Pedagogical Notes Separated from Child's Reading Screen */}
+                  <details className="pt-2 border-t border-stone-100">
+                    <summary className="text-xs font-semibold text-stone-600 hover:text-slate-900 cursor-pointer select-none">
+                      ملاحظات تربوية لولي الأمر حول بناء صفحات القصة (مخفية عن شاشة الطفل)
+                    </summary>
+                    <ul className="mt-2.5 space-y-1.5 text-xs text-slate-600 pr-4 list-disc">
+                      {pages.map((p) => (
+                        <li key={p.pageNumber}>
+                          <strong>صفحة {p.pageNumber}:</strong> {p.parentDesignNoteAr}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
                 </div>
               </div>
 
-              {/* Repeat Purchase Loop — Section 5 of User Brief */}
+              {/* Smart Repeat-Purchase Recommendations Using Saved Child Profile */}
               <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-xs font-semibold text-[#0F766E]">
-                      شخصية {experience.child.name} محفوظة بالفعل · بدون إعادة رفع الصورة
+                      ملف {experience.child.name} محفوظ في قاعدة البيانات · بدون إعادة إدخال البيانات
                     </p>
                     <h4 className="font-display text-lg font-bold text-slate-950">
                       ماذا تريد أن يتعلّم {experience.child.name} في التجربة القادمة؟
@@ -502,38 +772,39 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
                   )}
                 </div>
 
-                {/* Contextual related ideas */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   {recommendations.relatedIdeas.map((idea) => (
                     <button
                       key={idea.titleAr}
                       type="button"
                       onClick={() => {
-                        stopNarration();
+                        stopAudio();
                         onStartNextTopic(idea.baseTemplateId, idea.goalAr);
                       }}
-                      className="text-right p-4 rounded-xl border border-stone-200 bg-[#FAF9F6] hover:bg-white hover:border-[#0F766E] transition-all space-y-1.5 cursor-pointer"
+                      className="text-right p-4 rounded-xl border border-stone-200 bg-[#FAF9F6] hover:bg-white hover:border-[#0F766E] transition-all space-y-1.5 cursor-pointer flex flex-col justify-between"
                     >
-                      <p className="font-display text-sm font-bold text-slate-950">
-                        {idea.titleAr}
-                      </p>
-                      <p className="text-xs text-slate-600 leading-relaxed">{idea.goalAr}</p>
-                      <p className="text-xs font-semibold text-[#0F766E] pt-1">
-                        صمّمها لشخصية {experience.child.name} المحفوظة ←
+                      <div className="space-y-1">
+                        <p className="text-[11px] font-semibold text-[#0F766E]">{idea.reasonAr}</p>
+                        <p className="font-display text-sm font-bold text-slate-950">
+                          {idea.titleAr}
+                        </p>
+                        <p className="text-xs text-slate-600 leading-relaxed">{idea.goalAr}</p>
+                      </div>
+                      <p className="text-xs font-semibold text-slate-900 pt-2">
+                        ابدأها لشخصية {experience.child.name} ←
                       </p>
                     </button>
                   ))}
                 </div>
 
-                {/* Other flagship products */}
                 <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center gap-2">
-                  <span className="text-xs text-stone-500">أو اختر منتجاً آخر من المتجر:</span>
+                  <span className="text-xs text-stone-500">أو اختر تجربة جاهزة أخرى:</span>
                   {recommendations.otherProducts.map((other) => (
                     <button
                       key={other.id}
                       type="button"
                       onClick={() => {
-                        stopNarration();
+                        stopAudio();
                         onStartNextTopic(other.id, other.defaultGoalAr);
                       }}
                       className="px-3 py-1.5 text-xs font-semibold text-slate-800 bg-stone-100 hover:bg-stone-200/80 rounded-lg transition-colors cursor-pointer"

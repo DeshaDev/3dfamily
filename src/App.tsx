@@ -20,17 +20,42 @@ import { StoryProductPage } from './components/story-product/StoryProductPage';
 
 type AppPageId = 'story-product' | 'studio';
 
-function readInitialRoute(): { page: AppPageId; expId: string | null } {
+interface AppRouteState {
+  page: AppPageId;
+  expId: string | null;
+  expToken: string | null;
+  checkoutStatus: string | null;
+  checkoutSessionId: string | null;
+}
+
+function readInitialRoute(): AppRouteState {
   if (typeof window === 'undefined') {
-    return { page: 'story-product', expId: null };
+    return {
+      page: 'story-product',
+      expId: null,
+      expToken: null,
+      checkoutStatus: null,
+      checkoutSessionId: null,
+    };
   }
   const params = new URLSearchParams(window.location.search);
   const pageParam = params.get('page');
-  const expId = params.get('exp');
   if (pageParam === 'studio') {
-    return { page: 'studio', expId: null };
+    return {
+      page: 'studio',
+      expId: null,
+      expToken: null,
+      checkoutStatus: null,
+      checkoutSessionId: null,
+    };
   }
-  return { page: 'story-product', expId };
+  return {
+    page: 'story-product',
+    expId: params.get('exp'),
+    expToken: params.get('token'),
+    checkoutStatus: params.get('checkout'),
+    checkoutSessionId: params.get('session_id'),
+  };
 }
 
 const STORAGE_HISTORY_KEY = 'otsimo_arabic_nb3_history_v1';
@@ -47,9 +72,7 @@ function loadInitialHistory(): SavedGenerationItem[] {
 }
 
 export default function App() {
-  const [route, setRoute] = useState<{ page: AppPageId; expId: string | null }>(() =>
-    readInitialRoute(),
-  );
+  const [route, setRoute] = useState<AppRouteState>(() => readInitialRoute());
   const [inspectedCharacter, setInspectedCharacter] = useState<CharacterProfile | null>(null);
   const [studioTarget, setStudioTarget] = useState<GenerationTargetId>('sami');
   const [launchGameRequest, setLaunchGameRequest] = useState<{
@@ -75,7 +98,13 @@ export default function App() {
     } catch {
       // Ignore history push issues
     }
-    setRoute({ page, expId: null });
+    setRoute({
+      page,
+      expId: null,
+      expToken: null,
+      checkoutStatus: null,
+      checkoutSessionId: null,
+    });
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   };
 
@@ -137,6 +166,9 @@ export default function App() {
     return (
       <StoryProductPage
         initialExperienceId={route.expId}
+        initialExperienceToken={route.expToken}
+        checkoutStatus={route.checkoutStatus}
+        checkoutSessionId={route.checkoutSessionId}
         onOpenStudioPage={() => navigateToPage('studio')}
       />
     );

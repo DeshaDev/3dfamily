@@ -1,10 +1,16 @@
 import React, { useState } from 'react';
-import { CheckCircle2, RotateCcw, Sparkles, Trophy, XCircle } from 'lucide-react';
-import type { ChildProfile, ProductTemplate } from '../../lib/storyProductEngine';
+import { CheckCircle2, Info, RotateCcw, Sparkles, Trophy, XCircle } from 'lucide-react';
+import type {
+  ChildProfile,
+  CustomGameScenario,
+  ProductTemplate,
+} from '../../lib/storyProductEngine';
 
 interface EducationalMiniGamesProps {
   product: ProductTemplate;
   child: ChildProfile;
+  customScenarios?: readonly CustomGameScenario[];
+  assessmentDisclaimerAr?: string;
   onComplete: (score: number, maxScore: number) => void;
 }
 
@@ -17,69 +23,62 @@ interface SortFoodItem {
   feedbackAr: string;
 }
 
+/**
+ * Scientifically reviewed child-friendly nutrition items:
+ * Focuses on dietary variety, fiber, water, and limiting added sugars without exaggerated medical claims.
+ */
 const FRUIT_SORT_ITEMS: readonly SortFoodItem[] = [
   {
     id: 'red-apple',
-    labelAr: 'تفاحة حمراء مقرمشة',
-    hintAr: 'فاكهة طازجة غنية بالألياف',
+    labelAr: 'تفاحة حمراء طازجة',
+    hintAr: 'فاكهة كاملة غنية بالماء والألياف الغذائية',
     isHealthy: true,
     accentBg: '#FEF2F2',
-    feedbackAr: 'أحسنت! التفاح يمنح الجسم طاقة نظيفة ويساعد الأسنان والبطن.',
+    feedbackAr: 'أحسنت! التفاح الطازج خيار لذيذ وغني بالألياف ضمن الغذاء المتنوع اليومي.',
   },
   {
     id: 'soda',
-    labelAr: 'مشروب غازي مليء بالسكر',
-    hintAr: 'سكر زائد بدون فيتامينات',
+    labelAr: 'مشروب غازي محلّى',
+    hintAr: 'يحتوي على سكر مضاف مرتفع',
     isHealthy: false,
     accentBg: '#F8FAFC',
-    feedbackAr: 'اختيار ذكي! الماء وعصير الفاكهة الطبيعي أفضل بكثير للجسم.',
+    feedbackAr: 'اختيار واعٍ! شرب الماء الصافي وتناول الفاكهة الكاملة أفضل لوجباتك اليومية.',
   },
   {
     id: 'banana',
-    labelAr: 'موزة صفراء طازجة',
-    hintAr: 'تمنح نشاطاً للعب والركض',
+    labelAr: 'موزة طازجة',
+    hintAr: 'تمدّ الجسم بكربوهيدرات طبيعية للنشاط',
     isHealthy: true,
     accentBg: '#FEFCE8',
-    feedbackAr: 'ممتاز! الموز يمد العضلات بالطاقة السريعة أثناء اللعب.',
+    feedbackAr: 'ممتاز! الموز وجبة خفيفة طبيعية تناسب وقت اللعب والحركة.',
   },
   {
     id: 'sticky-candy',
     labelAr: 'حلوى سكرية لاصقة',
-    hintAr: 'تلتصق بالأسنان وتسبّب الخمول',
+    hintAr: 'سكر مضاف مرتفع يفضّل التقليل منه',
     isHealthy: false,
     accentBg: '#FDF2F8',
-    feedbackAr: 'رائع! التقليل من الحلوى يحافظ على نشاطك وأسنانك القوية.',
+    feedbackAr: 'رائع! التقليل من الحلويات اللاصقة يساعد في الحفاظ على توازن وجباتك اليومية.',
   },
   {
     id: 'orange',
-    labelAr: 'برتقالة غنية بفيتامين C',
-    hintAr: 'تحمي الجسم وتقوّي المناعة',
+    labelAr: 'برتقالة طازجة',
+    hintAr: 'مصدر طبيعي لفيتامين C والألياف',
     isHealthy: true,
     accentBg: '#FFF7ED',
-    feedbackAr: 'بطل! البرتقال يساعد الجسم على مقاومة البرد والبقاء قوياً.',
+    feedbackAr: 'أحسنت! البرتقال جزء مفيد من النظام الغذائي المتنوع الذي يدعم وظائف الجسم اليومية.',
   },
   {
     id: 'golden-apple',
-    labelAr: 'تفاحة ذهبية مع كوب ماء',
-    hintAr: 'وجبة خفيفة متكاملة ومنعشة',
+    labelAr: 'شرائح تفاح مع كوب ماء',
+    hintAr: 'وجبة خفيفة متوازنة ومنعشة',
     isHealthy: true,
     accentBg: '#F0FDF4',
-    feedbackAr: 'إجابة ذهبية! الفواكه مع الماء هما سر القوة اليومية.',
+    feedbackAr: 'اختيار متوازن! الفواكه الطازجة مع الماء عادة غذائية يومية رائعة.',
   },
 ];
 
-interface ScenarioQuestion {
-  id: string;
-  situationAr: string;
-  options: readonly {
-    id: string;
-    labelAr: string;
-    isBest: boolean;
-    feedbackAr: string;
-  }[];
-}
-
-const HONESTY_SCENARIOS: readonly ScenarioQuestion[] = [
+const HONESTY_SCENARIOS: readonly CustomGameScenario[] = [
   {
     id: 'park-bag',
     situationAr: 'وجدتَ حقيبة صغيرة ملوّنة على مقعد الحديقة وليس حولها أحد. ماذا تفعل؟',
@@ -88,7 +87,7 @@ const HONESTY_SCENARIOS: readonly ScenarioQuestion[] = [
         id: 'return',
         labelAr: 'أخبر والديّ ونسلّمها لحارس الحديقة ليعثر عليها صاحبها',
         isBest: true,
-        feedbackAr: 'تصرف أمين وشجاع! ستفرح صاحب الحقيبة كثيراً.',
+        feedbackAr: 'تصرف أمين ومسؤول! سيفرح صاحب الحقيبة عند استعادتها.',
       },
       {
         id: 'keep',
@@ -104,33 +103,33 @@ const HONESTY_SCENARIOS: readonly ScenarioQuestion[] = [
     options: [
       {
         id: 'truth',
-        labelAr: 'أخبر أمي أو أبي بالحقيقة فوراً وأعتذر وأساعد في التنظيف بحذر',
+        labelAr: 'أخبر أمي أو أبي بالحقيقة فوراً وأعتذر وأبتعد عن الزجاج بحذر',
         isBest: true,
-        feedbackAr: 'رائع! الاعتراف بالخطأ بصدق يزيد ثقة والديك بك.',
+        feedbackAr: 'رائع! قول الحقيقة بهدوء يحفظ السلامة ويزيد ثقة والديك بك.',
       },
       {
         id: 'hide',
         labelAr: 'أقول إن القطة أو أخي الصغير هو السبب',
         isBest: false,
-        feedbackAr: 'الكذب يكبر المشكلة، أما الصدق فيحلّها سريعاً وبهدوء.',
+        feedbackAr: 'إخفاء الحقيقة يكبّر المشكلة، أما الصدق فيحلّها سريعاً وبهدوء.',
       },
     ],
   },
   {
     id: 'extra-change',
-    situationAr: 'أعطاك البائع نقوداً زائدة بالخطأ عند شراء عصير. ما التصرف الصحيح؟',
+    situationAr: 'أعطاك البائع نقوداً زائدة بالخطأ عند شراء وجبة خفيفة. ما التصرف الصحيح؟',
     options: [
       {
         id: 'give-back',
         labelAr: 'أعيد الزيادة للبائع بابتسامة وأقول له: أخطأت في الباقي',
         isBest: true,
-        feedbackAr: 'ممتاز! هذا هو معنى الأمانة الحقيقية حتى في التفاصيل الصغيرة.',
+        feedbackAr: 'ممتاز! إعادة الحقوق حتى في التفاصيل الصغيرة تطبيق جميل للأمانة.',
       },
       {
         id: 'spend',
         labelAr: 'أشتري بها حلوى إضافية بسرعة',
         isBest: false,
-        feedbackAr: 'النقود الزائدة ليست حقنا؛ إعادتها تجعلنا نفخر بأنفسنا.',
+        feedbackAr: 'النقود الزائدة ليست حقنا؛ إعادتها تجعلنا نشعر بالرضا والفخر.',
       },
     ],
   },
@@ -142,19 +141,19 @@ const HONESTY_SCENARIOS: readonly ScenarioQuestion[] = [
         id: 'apologize',
         labelAr: 'أعتذر لصديقي بصدق ونصلح الصفحة معاً بلطف',
         isBest: true,
-        feedbackAr: 'أحسنت! الصدق مع الأصدقاء يحفظ المحبة والثقة.',
+        feedbackAr: 'أحسنت! الصراحة والاعتذار اللطيف يحفظان الصداقة والثقة.',
       },
       {
         id: 'ignore',
         labelAr: 'أعيدها في حقيبته دون أن أخبره شيئاً',
         isBest: false,
-        feedbackAr: 'الصديق يحترمك أكثر عندما تصارحه وتعتذر بأمانة.',
+        feedbackAr: 'الصديق يقدّر صراحتك واهتمامك أكثر عندما تعتذر بصدق.',
       },
     ],
   },
 ];
 
-const SHARING_SCENARIOS: readonly ScenarioQuestion[] = [
+const SHARING_SCENARIOS: readonly CustomGameScenario[] = [
   {
     id: 'one-train',
     situationAr: 'هناك قطار خشبي واحد في الحديقة، وصديقك يريد تجربته بينما تلعب به. ماذا تقترح؟',
@@ -169,7 +168,7 @@ const SHARING_SCENARIOS: readonly ScenarioQuestion[] = [
         id: 'refuse',
         labelAr: 'أخبئ القطار وأقول إنه لي وحدي ولا يلمسه أحد',
         isBest: false,
-        feedbackAr: 'اللعب وحيداً أقل متعة؛ تبادل الأدوار يصنع صداقات جميلة.',
+        feedbackAr: 'تبادل الأدوار يحفظ حقك في اللعب ويصنع صداقات جميلة في الوقت نفسه.',
       },
     ],
   },
@@ -199,7 +198,7 @@ const SHARING_SCENARIOS: readonly ScenarioQuestion[] = [
         id: 'invite',
         labelAr: 'أبتسم وأدعوه للانضمام معنا وأشرح له قواعد اللعبة',
         isBest: true,
-        feedbackAr: 'قلب جميل! دعوة صديق جديد تصنع أجمل ذكريات الطفولة.',
+        feedbackAr: 'قلب جميل! دعوة صديق جديد تصنع أجمل ذكريات اللعب.',
       },
       {
         id: 'ignore',
@@ -217,7 +216,7 @@ const SHARING_SCENARIOS: readonly ScenarioQuestion[] = [
         id: 'fair',
         labelAr: 'أنزل بابتسامة وأشجّعه حتى يأتي دوري من جديد',
         isBest: true,
-        feedbackAr: 'بطل عادل! احترام الدور يجعل الجميع يحب اللعب معك.',
+        feedbackAr: 'بطل عادل! احترام الدور يجعل الجميع يستمتع باللعب معك.',
       },
       {
         id: 'stay',
@@ -233,7 +232,7 @@ const TEETH_STEPS_ORDER = [
   {
     step: 1,
     id: 'paste',
-    labelAr: 'وضع كمية صغيرة من المعجون على الفرشاة الشجاعة',
+    labelAr: 'وضع كمية صغيرة من المعجون على الفرشاة',
   },
   {
     step: 2,
@@ -248,7 +247,7 @@ const TEETH_STEPS_ORDER = [
   {
     step: 4,
     id: 'rinse',
-    labelAr: 'المضمضة بالماء الصافي وغسل الفرشاة بابتسامة لؤلؤية',
+    labelAr: 'البصق والمضمضة بالماء الصافي وغسل الفرشاة بعد الانتهاء',
   },
 ] as const;
 
@@ -262,28 +261,32 @@ const SHUFFLED_TEETH_STEPS = [
 export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
   product,
   child,
+  customScenarios,
+  assessmentDisclaimerAr,
   onComplete,
 }) => {
   const childName = child.name.trim() || 'بطلنا';
 
-  // Fruit sorting state
   const [fruitIdx, setFruitIdx] = useState(0);
   const [fruitScore, setFruitScore] = useState(0);
   const [fruitFeedback, setFruitFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Scenario choice state (honesty + sharing)
   const [scenarioIdx, setScenarioIdx] = useState(0);
   const [scenarioScore, setScenarioScore] = useState(0);
   const [scenarioFeedback, setScenarioFeedback] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
 
-  // Teeth ordering state
   const [pickedSteps, setPickedSteps] = useState<number[]>([]);
   const [teethMistakes, setTeethMistakes] = useState(0);
   const [teethFeedback, setTeethFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [finished, setFinished] = useState(false);
+
+  const disclaimer =
+    assessmentDisclaimerAr ||
+    product.assessmentDisclaimerAr ||
+    'تعكس نتيجة اللعبة اختيارات الطفل في مواقف افتراضية داخل النشاط لفتح الحوار، ولا تُعدّ قياساً مباشراً لسلوكه الواقعي.';
 
   const resetGame = () => {
     setFruitIdx(0);
@@ -298,8 +301,11 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
     setFinished(false);
   };
 
-  // --- GAME 1: FRUIT SORTING ---
-  if (product.gameType === 'fruit_sort') {
+  // If the parent customized the goal, ALWAYS play the custom goal scenarios rather than a fixed template!
+  const useCustomScenarioGame = Boolean(customScenarios && customScenarios.length > 0);
+
+  // --- GAME 1: FRUIT SORTING (only when using default Golden Apple topic) ---
+  if (!useCustomScenarioGame && product.gameType === 'fruit_sort') {
     const currentItem = FRUIT_SORT_ITEMS[fruitIdx];
     const total = FRUIT_SORT_ITEMS.length;
 
@@ -312,7 +318,7 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
         ok: isCorrect,
         text: isCorrect
           ? currentItem.feedbackAr
-          : `انتبه يا ${childName}: ${currentItem.feedbackAr}`,
+          : `فكّر معي يا ${childName}: ${currentItem.feedbackAr}`,
       });
     };
 
@@ -331,14 +337,14 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <p className="text-xs font-medium text-stone-500">
-              لعبة التغذية التفاعلية · الجولة {Math.min(fruitIdx + 1, total)} من {total}
+              نشاط الغذاء المتوازن · الجولة {Math.min(fruitIdx + 1, total)} من {total}
             </p>
             <h3 className="font-display text-xl font-bold text-slate-950 mt-0.5">
-              ساعد {childName} في فرز سلة الفواكه والوجبة الصحية
+              ساعد {childName} في اختيار وجبة يومية متوازنة
             </h3>
           </div>
           <div className="text-sm font-semibold text-[#0F766E] tabular-nums">
-            النقاط: {fruitScore} / {total}
+            الإجابات الصحيحة: {fruitScore} / {total}
           </div>
         </div>
 
@@ -353,12 +359,13 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
           <div className="p-6 bg-[#F0FDF4] border border-emerald-200/80 rounded-2xl text-center space-y-3">
             <Trophy className="w-10 h-10 text-[#C88A2B] mx-auto" aria-hidden="true" />
             <h4 className="font-display text-xl font-bold text-slate-950">
-              أحسنت يا {childName}! اكتملت سلة الفواكه الصحية
+              أحسنت يا {childName}! اكتملت سلة الوجبة المتوازنة
             </h4>
             <p className="text-sm text-slate-700">
-              النتيجة: <span className="font-bold tabular-nums">{fruitScore}</span> من{' '}
-              <span className="font-bold tabular-nums">{total}</span> — أصبحت تعرف كيف تختار طعاماً يمنحك القوة والنشاط!
+              أجبت عن <span className="font-bold tabular-nums">{fruitScore}</span> من{' '}
+              <span className="font-bold tabular-nums">{total}</span> خيارات بشكل صحيح داخل النشاط.
             </p>
+            <p className="text-xs text-slate-500 max-w-lg mx-auto">{disclaimer}</p>
             <button
               type="button"
               onClick={resetGame}
@@ -374,7 +381,7 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
               className="p-6 rounded-xl border border-stone-200/70 text-center space-y-2"
               style={{ backgroundColor: currentItem.accentBg }}
             >
-              <p className="text-xs font-medium text-stone-500">العنصر الحالي في البستان</p>
+              <p className="text-xs font-medium text-stone-500">العنصر الحالي في السلة</p>
               <p className="font-display text-2xl font-extrabold text-slate-950">
                 {currentItem.labelAr}
               </p>
@@ -388,7 +395,7 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
                 onClick={() => handleFruitPick(true)}
                 className="py-3.5 px-4 text-sm font-display font-bold text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 rounded-xl transition-colors cursor-pointer"
               >
-                أضِفه إلى سلة الغذاء الصحي
+                خيار يومي متوازن
               </button>
               <button
                 type="button"
@@ -396,7 +403,7 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
                 onClick={() => handleFruitPick(false)}
                 className="py-3.5 px-4 text-sm font-display font-bold text-slate-800 bg-stone-100 hover:bg-stone-200/80 disabled:opacity-60 rounded-xl transition-colors cursor-pointer"
               >
-                نقلّل منه (ليس للوجبة اليومية)
+                نقلّل منه (سكر مضاف مرتفع)
               </button>
             </div>
 
@@ -431,8 +438,8 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
     );
   }
 
-  // --- GAME 3: TEETH STEP ORDERING ---
-  if (product.gameType === 'teeth_steps') {
+  // --- GAME 3: TEETH STEP ORDERING (default Clean Teeth topic) ---
+  if (!useCustomScenarioGame && product.gameType === 'teeth_steps') {
     const nextExpectedStep = pickedSteps.length + 1;
     const total = TEETH_STEPS_ORDER.length;
 
@@ -464,10 +471,10 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <p className="text-xs font-medium text-stone-500">
-              لعبة مدينة الأسنان · رتّب الخطوات من ١ إلى ٤ بالترتيب الصحيح
+              نشاط مدينة الأسنان · رتّب الخطوات من ١ إلى ٤ بالترتيب الصحيح
             </p>
             <h3 className="font-display text-xl font-bold text-slate-950 mt-0.5">
-              انقر خطوات تنظيف الأسنان بالترتيب لإنقاذ المدينة
+              انقر خطوات تنظيف الأسنان بالترتيب الصحيح
             </h3>
           </div>
           <div className="text-sm font-semibold text-[#0F766E] tabular-nums">
@@ -486,11 +493,9 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
           <div className="p-6 bg-[#F0FDF4] border border-emerald-200/80 rounded-2xl text-center space-y-3">
             <Sparkles className="w-10 h-10 text-[#0F766E] mx-auto" aria-hidden="true" />
             <h4 className="font-display text-xl font-bold text-slate-950">
-              مبروك يا {childName}! أنقذتَ مدينة الأسنان اللؤلؤية
+              مبروك يا {childName}! رتّبت خطوات تنظيف الأسنان بنجاح
             </h4>
-            <p className="text-sm text-slate-700">
-              رتّبت كل خطوات تنظيف الأسنان بنجاح — جاهز لتطبيقها قبل النوم الليلة!
-            </p>
+            <p className="text-xs text-slate-500 max-w-lg mx-auto">{disclaimer}</p>
             <button
               type="button"
               onClick={resetGame}
@@ -541,13 +546,17 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
     );
   }
 
-  // --- GAMES 2 & 4: HONESTY & SHARING SCENARIOS ---
-  const scenarios =
-    product.gameType === 'honesty_choices' ? HONESTY_SCENARIOS : SHARING_SCENARIOS;
-  const currentScenario = scenarios[scenarioIdx];
+  // --- SCENARIO GAMES (Honesty, Sharing, AND any Parent-Customized Learning Goal) ---
+  const scenarios = useCustomScenarioGame
+    ? customScenarios!
+    : product.gameType === 'honesty_choices'
+      ? HONESTY_SCENARIOS
+      : SHARING_SCENARIOS;
+
+  const currentScenario = scenarios[scenarioIdx] ?? scenarios[0];
   const totalScenarios = scenarios.length;
 
-  const handleScenarioPick = (opt: ScenarioQuestion['options'][number]) => {
+  const handleScenarioPick = (opt: CustomGameScenario['options'][number]) => {
     if (scenarioFeedback || finished) return;
     const nextScore = opt.isBest ? scenarioScore + 1 : scenarioScore;
     setScenarioScore(nextScore);
@@ -565,27 +574,35 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
   };
 
   return (
-    <div className="space-y-5" data-testid={`mini-game-${product.gameType}`}>
+    <div
+      className="space-y-5"
+      data-testid={useCustomScenarioGame ? 'mini-game-custom' : `mini-game-${product.gameType}`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <p className="text-xs font-medium text-stone-500">
-            مواقف عملية · الموقف {Math.min(scenarioIdx + 1, totalScenarios)} من {totalScenarios}
+            {useCustomScenarioGame ? 'مواقف مخصّصة لهدفك التربوي' : 'مواقف حوارية عملية'} · الموقف{' '}
+            {Math.min(scenarioIdx + 1, totalScenarios)} من {totalScenarios}
           </p>
           <h3 className="font-display text-xl font-bold text-slate-950 mt-0.5">
-            {product.gameType === 'honesty_choices'
-              ? `كيف يتصرف ${childName} بأمانة؟`
-              : `كيف يشارك ${childName} بذكاء؟`}
+            {useCustomScenarioGame
+              ? `كيف يتصرف ${childName} في هذه المواقف؟`
+              : product.gameType === 'honesty_choices'
+                ? `كيف يختار ${childName} التصرف الأمين؟`
+                : `كيف يشارك ${childName} بذكاء؟`}
           </h3>
         </div>
         <div className="text-sm font-semibold text-[#0F766E] tabular-nums">
-          اختيارات حكيمة: {scenarioScore} / {totalScenarios}
+          إجابات النشاط: {scenarioScore} / {totalScenarios}
         </div>
       </div>
 
       <div className="h-2 w-full bg-stone-200/80 rounded-full overflow-hidden">
         <div
           className="h-full bg-[#0F766E] transition-all duration-300"
-          style={{ width: `${((finished ? totalScenarios : scenarioIdx) / totalScenarios) * 100}%` }}
+          style={{
+            width: `${((finished ? totalScenarios : scenarioIdx) / totalScenarios) * 100}%`,
+          }}
         />
       </div>
 
@@ -593,12 +610,17 @@ export const EducationalMiniGames: React.FC<EducationalMiniGamesProps> = ({
         <div className="p-6 bg-[#F0FDF4] border border-emerald-200/80 rounded-2xl text-center space-y-3">
           <Trophy className="w-10 h-10 text-[#C88A2B] mx-auto" aria-hidden="true" />
           <h4 className="font-display text-xl font-bold text-slate-950">
-            ممتاز يا {childName}! أنهيت جميع المواقف بنجاح
+            أحسنت يا {childName}! أنهيت جميع مواقف النشاط
           </h4>
           <p className="text-sm text-slate-700">
-            حققت <span className="font-bold tabular-nums">{scenarioScore}</span> من{' '}
-            <span className="font-bold tabular-nums">{totalScenarios}</span> اختيارات رائعة تعكس القيمة الحقيقية في الحياة اليومية.
+            اختار {childName}{' '}
+            <span className="font-bold tabular-nums">{scenarioScore}</span> من{' '}
+            <span className="font-bold tabular-nums">{totalScenarios}</span> إجابات مناسبة داخل مواقف اللعبة.
           </p>
+          <div className="p-3 bg-white/90 border border-stone-200 rounded-xl text-xs text-slate-600 flex items-start gap-2 text-right max-w-xl mx-auto">
+            <Info className="w-4 h-4 text-[#0F766E] shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{disclaimer}</span>
+          </div>
           <button
             type="button"
             onClick={resetGame}
