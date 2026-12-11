@@ -29,25 +29,31 @@ import {
   type OfferTierId,
   type ProductTemplateId,
   type PurchasedExperience,
+  type StorySource,
 } from './src/lib/storyProductEngine.ts';
 import {
-  adjustParentCredits,
   createOrderRecord,
   generateAccessToken,
   generateSecureId,
   getExperienceAuthorized,
   getExperienceByIdRaw,
+  getMediaBlob,
   getOrderById,
   getOrderByStripeSession,
-  getParentProfile,
-  listExperiencesByProfile,
+  getParentProfileByHash,
+  getStorageRuntimeInfo,
+  hashProfileKey,
+  isValidProfileKey,
+  listRedactedExperiencesByProfileHash,
   markOrderFulfilled,
-  resolveSafeMediaPath,
+  redactExperienceForList,
+  replaceExperienceStoryContent,
   saveExperienceRecord,
   updateExperienceAssets,
   updateExperienceProgress,
   updateOrderStripeSession,
-  upsertParentProfile,
+  upsertParentProfileByHash,
+  type ExperienceAuthCredentials,
   type StoredOrder,
 } from './src/server/database.ts';
 import {
@@ -99,10 +105,24 @@ function getPublicBaseUrl(req: express.Request): string {
   return `${proto}://${host}`;
 }
 
-function sanitizeProfileKey(raw: unknown): string {
-  const str = typeof raw === 'string' ? raw.trim() : '';
-  if (/^[a-zA-Z0-9_-]{8,64}$/.test(str)) return str;
-  return generateSecureId('prof', 8).toLowerCase();
+function extractProfileKeyFromReq(req: express.Request, bodyKey?: unknown): string | null {
+  const fromHeader = typeof req.headers['x-profile-key'] === 'string' ? req.headers['x-profile-key'].trim() : '';
+  const fromParam = typeof req.params.profileKey === 'string' ? req.params.profileKey.trim() : '';
+  const fromBody = typeof bodyKey === 'string' ? bodyKey.trim() : '';
+  const candidate = fromHeader || fromBody || fromParam;
+  if (!candidate || !isValidProfileKey(candidate)) return null;
+  return candidate;
+}
+
+function extractAuthCreds(req: express.Request, bodyToken?: unknown): ExperienceAuthCredentials {
+  const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  const fromBody = typeof bodyToken === 'string' ? bodyToken.trim() : '';
+  const profileKey =
+    typeof req.headers['x-profile-key'] === 'string' ? req.headers['x-profile-key'].trim() : '';
+  return {
+    token: fromBody || queryToken || undefined,
+    profileKey: profileKey && isValidProfileKey(profileKey) ? profileKey : undefined,
+  };
 }
 
 function sanitizeChildProfile(raw: Partial<ChildProfile> | undefined): ChildProfile {
@@ -161,13 +181,15 @@ function mapGeminiErrorToArabic(err: unknown): { status: number; messageAr: stri
   };
 }
 
+const AI_CUSTOM_STORY_TIMEOUT_MS = 22_000;
+
 async function fulfillOrderIntoExperience(
   order: StoredOrder,
   paymentStatus: 'paid' | 'credit_redeemed' | 'demo_preview',
 ): Promise<PurchasedExperience> {
   // Idempotent: if already fulfilled, return the saved experience directly
   if (order.experienceId) {
-    const existing = getExperienceByIdRaw(order.experienceId);
+    const existing = await getExperienceByIdRaw(order.experienceId);
     if (existing) return existing;
   }
 
@@ -175,20 +197,40 @@ async function fulfillOrderIntoExperience(
   const customized = isGoalCustomized(draft.productId, draft.learningGoal);
 
   let aiBundle: Awaited<ReturnType<typeof generateCustomStoryAndGameAI>> | null = null;
-  if (customized && isGeminiConfigured()) {
-    try {
-      aiBundle = await Promise.race([
-        generateCustomStoryAndGameAI({
-          productId: draft.productId,
-          child: draft.child,
-          learningGoal: draft.learningGoal,
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('AI_STORY_TIMEOUT')), 12000),
-        ),
-      ]);
-    } catch (err) {
-      console.warn('AI custom story generation fell back to deterministic goal engine:', err);
+  let storySource: StorySource = 'template';
+  let storySourceNoteAr: string | undefined;
+
+  if (customized) {
+    if (!isGeminiConfigured()) {
+      storySource = 'fallback_error';
+      storySourceNoteAr =
+        'تم استخدام المحرّك التربوي البديل لأن مفتاح الذكاء الاصطناعي غير مضاف حالياً في Settings > Secrets.';
+    } else {
+      try {
+        aiBundle = await Promise.race([
+          generateCustomStoryAndGameAI({
+            productId: draft.productId,
+            child: draft.child,
+            learningGoal: draft.learningGoal,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('AI_STORY_TIMEOUT')), AI_CUSTOM_STORY_TIMEOUT_MS),
+          ),
+        ]);
+        storySource = 'ai';
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        console.warn('AI custom story generation fell back to deterministic goal engine:', err);
+        if (msg.includes('AI_STORY_TIMEOUT')) {
+          storySource = 'fallback_timeout';
+          storySourceNoteAr =
+            'استغرق التوليد المخصص وقتاً أطول من المتوقع (أكثر من ٢٢ ثانية)، فتم إنشاء التجربة بالمحرّك التربوي البديل حتى لا يتعطل طلبك. يمكنك إعادة محاولة التوليد المخصص في أي وقت من الزر أدناه.';
+        } else {
+          storySource = 'fallback_error';
+          storySourceNoteAr =
+            'تعذّر إكمال التوليد المخصص بالذكاء الاصطناعي في هذه اللحظة، فتم إنشاء التجربة بالمحرّك التربوي البديل. يمكنك إعادة المحاولة من الزر أدناه.';
+        }
+      }
     }
   }
 
@@ -198,7 +240,7 @@ async function fulfillOrderIntoExperience(
   const exp = createPurchasedExperience({
     id: expId,
     accessToken,
-    profileKey: order.profileKey,
+    profileKey: order.profileKeyHash,
     orderId: order.id,
     paymentStatus,
     currency: draft.currency,
@@ -206,6 +248,12 @@ async function fulfillOrderIntoExperience(
     offerId: draft.offerId,
     child: draft.child,
     learningGoal: draft.learningGoal,
+    storySource,
+    storySourceNoteAr,
+    autoGenerateChildScenes:
+      typeof draft.autoGenerateChildScenes === 'boolean'
+        ? draft.autoGenerateChildScenes
+        : Boolean(draft.child.hasCharacter25d),
     storyPages: aiBundle?.storyPages,
     customScenarios: aiBundle?.customScenarios,
     parentSummary: aiBundle?.parentSummary,
@@ -215,21 +263,21 @@ async function fulfillOrderIntoExperience(
     exp.titleAr = aiBundle.titleAr;
   }
 
-  saveExperienceRecord(exp);
-  markOrderFulfilled(order.id, exp.id);
+  await saveExperienceRecord(exp, order.profileKeyHash);
+  await markOrderFulfilled(order.id, exp.id);
 
-  const profile = getParentProfile(order.profileKey);
+  const profile = await getParentProfileByHash(order.profileKeyHash);
   const nextCredits = computeCreditsAfterPurchase(
     profile?.prepaidCredits ?? 0,
     draft.offerId,
     paymentStatus === 'credit_redeemed',
   );
-  upsertParentProfile(order.profileKey, draft.child, nextCredits);
+  await upsertParentProfileByHash(order.profileKeyHash, draft.child, nextCredits);
 
   return exp;
 }
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
 
@@ -252,16 +300,20 @@ async function startServer() {
       const event = stripe.webhooks.constructEvent(req.body as Buffer, sig, webhookSecret);
       if (event.type === 'checkout.session.completed') {
         const session = event.data.object as Stripe.Checkout.Session;
-        const order = getOrderByStripeSession(session.id);
+        const order = await getOrderByStripeSession(session.id);
         if (order && session.payment_status === 'paid') {
           if (order.draftPayload.upgradeExperienceId) {
-            const target = getExperienceByIdRaw(order.draftPayload.upgradeExperienceId);
+            const target = await getExperienceByIdRaw(order.draftPayload.upgradeExperienceId);
             if (target) {
-              updateExperienceAssets(target.id, target.accessToken, {
-                includesGame: true,
-                offerId: 'story_plus_game',
-              });
-              markOrderFulfilled(order.id, target.id);
+              await updateExperienceAssets(
+                target.id,
+                { token: target.accessToken },
+                {
+                  includesGame: true,
+                  offerId: 'story_plus_game',
+                },
+              );
+              await markOrderFulfilled(order.id, target.id);
             }
           } else {
             await fulfillOrderIntoExperience(order, 'paid');
@@ -276,24 +328,32 @@ async function startServer() {
 
   app.use(express.json({ limit: '8mb' }));
 
-  // Serve saved generated images and WAV narration files safely
-  app.get('/api/media/:filename', (req, res) => {
-    const resolved = resolveSafeMediaPath(req.params.filename);
-    if (!resolved) {
-      res.status(404).json({ error: 'الملف المطلوب غير موجود.' });
-      return;
+  // Serve generated images & WAV narration directly from database media_blobs (survives container restarts)
+  app.get('/api/media/:filename', async (req, res) => {
+    try {
+      const blob = await getMediaBlob(String(req.params.filename ?? ''));
+      if (!blob) {
+        res.status(404).json({ error: 'الملف المطلوب غير موجود.' });
+        return;
+      }
+      res.setHeader('Content-Type', blob.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(blob.data);
+    } catch {
+      res.status(500).json({ error: 'تعذّر قراءة ملف الوسائط.' });
     }
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    res.sendFile(resolved);
   });
 
   app.get('/api/health', (_req, res) => {
+    const storage = getStorageRuntimeInfo();
     res.json({
       ok: true,
       model: NANO_BANANA_3_MODEL,
       hasApiKey: isGeminiConfigured(),
       stripeConfigured: Boolean(getStripeClient()),
-      database: 'sqlite',
+      database: storage.engine,
+      storage,
     });
   });
 
@@ -301,37 +361,60 @@ async function startServer() {
     res.json({
       stripeConfigured: Boolean(getStripeClient()),
       geminiConfigured: isGeminiConfigured(),
+      storage: getStorageRuntimeInfo(),
       currencies: MARKET_CURRENCIES,
     });
   });
 
-  // --- PARENT PROFILE & SERVER-SIDE EXPERIENCE LIBRARY ---
-  app.get('/api/profile/:profileKey', (req, res) => {
-    const profileKey = sanitizeProfileKey(req.params.profileKey);
-    const profile = getParentProfile(profileKey);
-    const experiences = listExperiencesByProfile(profileKey);
-    res.json({
-      profileKey,
-      profile: profile?.child ?? null,
-      prepaidCredits: profile?.prepaidCredits ?? 0,
-      experiences,
-    });
-  });
+  // --- PARENT PROFILE & SERVER-SIDE EXPERIENCE LIBRARY (NEVER EXPOSES accessToken IN LISTS) ---
+  const handleGetProfile: express.RequestHandler = async (req, res) => {
+    const profileKey = extractProfileKeyFromReq(req);
+    if (!profileKey) {
+      res.status(400).json({ error: 'مفتاح الجلسة غير صالح.' });
+      return;
+    }
+    try {
+      const keyHash = hashProfileKey(profileKey);
+      const profile = await getParentProfileByHash(keyHash);
+      const experiences = await listRedactedExperiencesByProfileHash(keyHash);
+      res.json({
+        profile: profile?.child ?? null,
+        prepaidCredits: profile?.prepaidCredits ?? 0,
+        experiences,
+      });
+    } catch {
+      res.status(500).json({ error: 'تعذّر تحميل بيانات الحساب حالياً.' });
+    }
+  };
 
-  app.put('/api/profile/:profileKey', (req, res) => {
-    const profileKey = sanitizeProfileKey(req.params.profileKey);
+  const handlePutProfile: express.RequestHandler = async (req, res) => {
+    const profileKey = extractProfileKeyFromReq(req);
+    if (!profileKey) {
+      res.status(400).json({ error: 'مفتاح الجلسة غير صالح.' });
+      return;
+    }
     const child = sanitizeChildProfile((req.body ?? {}).child);
     if (child.name.length < 2) {
       res.status(400).json({ error: 'اسم الطفل مطلوب (حرفان على الأقل).' });
       return;
     }
-    const saved = upsertParentProfile(profileKey, child);
-    res.json({
-      profileKey: saved.profileKey,
-      profile: saved.child,
-      prepaidCredits: saved.prepaidCredits,
-    });
-  });
+    try {
+      const keyHash = hashProfileKey(profileKey);
+      const saved = await upsertParentProfileByHash(keyHash, child);
+      res.json({
+        profile: saved.child,
+        prepaidCredits: saved.prepaidCredits,
+      });
+    } catch {
+      res.status(500).json({ error: 'تعذّر حفظ بيانات الطفل حالياً.' });
+    }
+  };
+
+  app.get('/api/profile', handleGetProfile);
+  app.put('/api/profile', handlePutProfile);
+  // Keep legacy route path hardened (requires strong key & returns strictly redacted list without accessToken)
+  app.get('/api/profile/:profileKey', handleGetProfile);
+  app.put('/api/profile/:profileKey', handlePutProfile);
 
   // --- REAL CHECKOUT (STRIPE + VERIFIED CREDITS + TRANSPARENT PREVIEW MODE) ---
   app.post('/api/checkout/create-session', async (req, res) => {
@@ -342,15 +425,25 @@ async function startServer() {
       currency?: MarketCurrencyId;
       child?: Partial<ChildProfile>;
       learningGoal?: string;
+      autoGenerateChildScenes?: boolean;
       usePrepaidCredit?: boolean;
     };
 
-    const profileKey = sanitizeProfileKey(body.profileKey);
+    const profileKey = extractProfileKeyFromReq(req, body.profileKey);
+    if (!profileKey) {
+      res.status(400).json({ error: 'مفتاح الجلسة المشفّر غير صالح؛ يرجى تحديث الصفحة.' });
+      return;
+    }
+    const profileKeyHash = hashProfileKey(profileKey);
     const product = getProductById((body.productId ?? 'golden-apple') as ProductTemplateId);
     const offer = getOfferById((body.offerId ?? 'story_plus_game') as OfferTierId);
     const currency = getCurrencyById(body.currency);
     const child = sanitizeChildProfile(body.child);
     const learningGoal = String(body.learningGoal ?? product.defaultGoalAr).trim();
+    const autoGenerateChildScenes =
+      typeof body.autoGenerateChildScenes === 'boolean'
+        ? body.autoGenerateChildScenes
+        : Boolean(child.hasCharacter25d);
 
     const validation = validateExperienceOrder({
       childName: child.name,
@@ -362,9 +455,9 @@ async function startServer() {
       return;
     }
 
-    // 1) Prepaid credit redemption (verified strictly against server SQLite balance)
+    // 1) Prepaid credit redemption (verified strictly against server DB balance)
     if (body.usePrepaidCredit) {
-      const existingProfile = getParentProfile(profileKey);
+      const existingProfile = await getParentProfileByHash(profileKeyHash);
       if (!existingProfile || existingProfile.prepaidCredits <= 0) {
         res.status(400).json({ error: 'لا يوجد رصيد مسبق كافٍ لهذا الحساب.' });
         return;
@@ -372,7 +465,7 @@ async function startServer() {
 
       const order: StoredOrder = {
         id: generateSecureId('ORD', 4),
-        profileKey,
+        profileKeyHash,
         productId: product.id,
         offerId: 'story_plus_game',
         currency: currency.id,
@@ -386,18 +479,18 @@ async function startServer() {
           currency: currency.id,
           child,
           learningGoal,
+          autoGenerateChildScenes,
         },
         createdAt: new Date().toISOString(),
       };
-      createOrderRecord(order);
+      await createOrderRecord(order);
       const experience = await fulfillOrderIntoExperience(order, 'credit_redeemed');
-      const updatedProfile = getParentProfile(profileKey);
+      const updatedProfile = await getParentProfileByHash(profileKeyHash);
       res.json({
         mode: 'fulfilled',
         orderId: order.id,
         experience,
         prepaidCredits: updatedProfile?.prepaidCredits ?? 0,
-        profileKey,
       });
       return;
     }
@@ -405,7 +498,7 @@ async function startServer() {
     const authoritativePrice = getOfferPriceForCurrency(offer.id, currency.id);
     const order: StoredOrder = {
       id: generateSecureId('ORD', 4),
-      profileKey,
+      profileKeyHash,
       productId: product.id,
       offerId: offer.id,
       currency: currency.id,
@@ -419,10 +512,11 @@ async function startServer() {
         currency: currency.id,
         child,
         learningGoal,
+        autoGenerateChildScenes,
       },
       createdAt: new Date().toISOString(),
     };
-    createOrderRecord(order);
+    await createOrderRecord(order);
 
     const stripe = getStripeClient();
     if (!stripe) {
@@ -430,7 +524,6 @@ async function startServer() {
       res.json({
         mode: 'stripe_unconfigured',
         orderId: order.id,
-        profileKey,
         amountFormatted: authoritativePrice.formattedAr,
         messageAr:
           'بوابة الدفع الحقيقية (Stripe Checkout) مربوطة وجاهزة، لكن مفتاح STRIPE_SECRET_KEY غير مضاف بعد في Settings > Secrets. يمكنك تشغيل طلب تجريبي في وضع المعاينة لاختبار توليد التجربة وحفظها في قاعدة البيانات.',
@@ -445,7 +538,6 @@ async function startServer() {
         client_reference_id: order.id,
         metadata: {
           orderId: order.id,
-          profileKey,
           productId: product.id,
           offerId: offer.id,
         },
@@ -466,12 +558,11 @@ async function startServer() {
         cancel_url: `${baseUrl}/?page=story-product&checkout=cancelled`,
       });
 
-      updateOrderStripeSession(order.id, session.id);
+      await updateOrderStripeSession(order.id, session.id);
       res.json({
         mode: 'stripe',
         checkoutUrl: session.url,
         orderId: order.id,
-        profileKey,
       });
     } catch (err) {
       res.status(502).json({
@@ -480,7 +571,7 @@ async function startServer() {
     }
   });
 
-  // Explicit preview-mode fulfillment (ONLY permitted when STRIPE_SECRET_KEY is unset)
+  // Explicit preview-mode fulfillment (ONLY permitted when STRIPE_SECRET_KEY is unset AND caller owns the order)
   app.post('/api/checkout/demo-fulfill', async (req, res) => {
     if (getStripeClient()) {
       res.status(403).json({
@@ -489,20 +580,24 @@ async function startServer() {
       return;
     }
     const orderId = String((req.body ?? {}).orderId ?? '').trim();
-    const order = getOrderById(orderId);
+    const order = await getOrderById(orderId);
     if (!order) {
       res.status(404).json({ error: 'لم يتم العثور على الطلب المحدد.' });
       return;
     }
+    const callerProfileKey = extractProfileKeyFromReq(req, (req.body ?? {}).profileKey);
+    if (!callerProfileKey || hashProfileKey(callerProfileKey) !== order.profileKeyHash) {
+      res.status(403).json({ error: 'غير مصرّح بتنفيذ هذا الطلب.' });
+      return;
+    }
 
     const experience = await fulfillOrderIntoExperience(order, 'demo_preview');
-    const updatedProfile = getParentProfile(order.profileKey);
+    const updatedProfile = await getParentProfileByHash(order.profileKeyHash);
     res.json({
       mode: 'fulfilled',
       orderId: order.id,
       experience,
       prepaidCredits: updatedProfile?.prepaidCredits ?? 0,
-      profileKey: order.profileKey,
     });
   });
 
@@ -522,38 +617,40 @@ async function startServer() {
         return;
       }
 
-      const order = getOrderByStripeSession(session.id);
+      const order = await getOrderByStripeSession(session.id);
       if (!order) {
         res.status(404).json({ error: 'لم يتم العثور على الطلب المرتبط بهذه الجلسة.' });
         return;
       }
 
       if (order.draftPayload.upgradeExperienceId) {
-        const target = getExperienceByIdRaw(order.draftPayload.upgradeExperienceId);
+        const target = await getExperienceByIdRaw(order.draftPayload.upgradeExperienceId);
         if (!target) {
           res.status(404).json({ error: 'التجربة المطلوب ترقيتها غير موجودة.' });
           return;
         }
-        const upgraded = updateExperienceAssets(target.id, target.accessToken, {
-          includesGame: true,
-          offerId: 'story_plus_game',
-        });
-        markOrderFulfilled(order.id, target.id);
-        const profile = getParentProfile(order.profileKey);
+        const upgraded = await updateExperienceAssets(
+          target.id,
+          { token: target.accessToken },
+          {
+            includesGame: true,
+            offerId: 'story_plus_game',
+          },
+        );
+        await markOrderFulfilled(order.id, target.id);
+        const profile = await getParentProfileByHash(order.profileKeyHash);
         res.json({
           experience: upgraded,
           prepaidCredits: profile?.prepaidCredits ?? 0,
-          profileKey: order.profileKey,
         });
         return;
       }
 
       const experience = await fulfillOrderIntoExperience(order, 'paid');
-      const profile = getParentProfile(order.profileKey);
+      const profile = await getParentProfileByHash(order.profileKeyHash);
       res.json({
         experience,
         prepaidCredits: profile?.prepaidCredits ?? 0,
-        profileKey: order.profileKey,
       });
     } catch (err) {
       res.status(502).json({
@@ -562,21 +659,33 @@ async function startServer() {
     }
   });
 
-  // --- CROSS-DEVICE PERMANENT EXPERIENCE ACCESS (BY ID + ACCESS TOKEN) ---
-  app.get('/api/experiences/:id', (req, res) => {
+  // --- CROSS-DEVICE PERMANENT EXPERIENCE ACCESS (BY TOKEN OR OWNER X-Profile-Key) ---
+  app.get('/api/experiences/:id', async (req, res) => {
     const id = String(req.params.id ?? '').trim();
-    const token = String(req.query.token ?? '').trim();
-    const experience = getExperienceAuthorized(id, token);
+    const creds = extractAuthCreds(req);
+    const experience = await getExperienceAuthorized(id, creds);
     if (!experience) {
       res.status(404).json({
         error: 'لم يتم العثور على هذه التجربة أو أن رابط الوصول الخاص غير صحيح.',
       });
       return;
     }
-    res.json({ experience });
+    res.json({ experience: redactExperienceForList(experience) });
   });
 
-  app.patch('/api/experiences/:id', (req, res) => {
+  // Explicit share-link retrieval: ONLY returns tokenized URL when requested by owner or valid token holder
+  app.post('/api/experiences/:id/share-link', async (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const creds = extractAuthCreds(req, (req.body ?? {}).token);
+    const experience = await getExperienceAuthorized(id, creds);
+    if (!experience) {
+      res.status(403).json({ error: 'غير مصرّح بالحصول على رابط مشاركة هذه التجربة.' });
+      return;
+    }
+    res.json({ shareUrlPath: experience.shareUrlPath });
+  });
+
+  app.patch('/api/experiences/:id', async (req, res) => {
     const id = String(req.params.id ?? '').trim();
     const body = (req.body ?? {}) as {
       token?: string;
@@ -586,7 +695,8 @@ async function startServer() {
       gameMaxScore?: number;
       chosenStoryBranch?: 'a' | 'b';
     };
-    const updated = updateExperienceProgress(id, String(body.token ?? ''), {
+    const creds = extractAuthCreds(req, body.token);
+    const updated = await updateExperienceProgress(id, creds, {
       completedStory: body.completedStory,
       completedGame: body.completedGame,
       gameScore: body.gameScore,
@@ -600,19 +710,58 @@ async function startServer() {
       res.status(403).json({ error: 'تعذّر تحديث التقدّم: رابط الوصول غير صالح.' });
       return;
     }
-    res.json({ experience: updated });
+    res.json({ experience: redactExperienceForList(updated) });
+  });
+
+  // Retry custom AI story generation if an experience previously fell back due to timeout/error
+  app.post('/api/experiences/:id/regenerate-story', async (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const body = (req.body ?? {}) as { token?: string };
+    const creds = extractAuthCreds(req, body.token);
+    const existing = await getExperienceAuthorized(id, creds);
+    if (!existing) {
+      res.status(403).json({ error: 'رابط الوصول غير صالح.' });
+      return;
+    }
+
+    try {
+      const aiBundle = await Promise.race([
+        generateCustomStoryAndGameAI({
+          productId: existing.productId,
+          child: existing.child,
+          learningGoal: existing.learningGoalAr,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('AI_STORY_TIMEOUT')), AI_CUSTOM_STORY_TIMEOUT_MS),
+        ),
+      ]);
+
+      const updated = await replaceExperienceStoryContent(existing.id, creds, {
+        titleAr: aiBundle.titleAr,
+        storyPages: aiBundle.storyPages,
+        customScenarios: aiBundle.customScenarios,
+        parentSummary: aiBundle.parentSummary,
+        storySource: 'ai',
+        storySourceNoteAr: null,
+      });
+      res.json({ experience: updated ? redactExperienceForList(updated) : null });
+    } catch (err) {
+      const mapped = mapGeminiErrorToArabic(err);
+      res.status(mapped.status).json({ error: mapped.messageAr });
+    }
   });
 
   app.post('/api/experiences/:id/upgrade-game', async (req, res) => {
     const id = String(req.params.id ?? '').trim();
     const body = (req.body ?? {}) as { token?: string; currency?: MarketCurrencyId };
-    const existing = getExperienceAuthorized(id, String(body.token ?? ''));
+    const creds = extractAuthCreds(req, body.token);
+    const existing = await getExperienceAuthorized(id, creds);
     if (!existing) {
       res.status(403).json({ error: 'رابط الوصول غير صالح.' });
       return;
     }
     if (existing.includesGame) {
-      res.json({ mode: 'fulfilled', experience: existing });
+      res.json({ mode: 'fulfilled', experience: redactExperienceForList(existing) });
       return;
     }
 
@@ -621,17 +770,20 @@ async function startServer() {
     const stripe = getStripeClient();
 
     if (!stripe) {
-      const upgraded = updateExperienceAssets(existing.id, existing.accessToken, {
+      const upgraded = await updateExperienceAssets(existing.id, creds, {
         includesGame: true,
         offerId: 'story_plus_game',
       });
-      res.json({ mode: 'demo_upgraded', experience: upgraded });
+      res.json({
+        mode: 'demo_upgraded',
+        experience: upgraded ? redactExperienceForList(upgraded) : null,
+      });
       return;
     }
 
     const order: StoredOrder = {
       id: generateSecureId('UPG', 4),
-      profileKey: existing.profileKey ?? 'guest',
+      profileKeyHash: existing.profileKey ?? hashProfileKey(generateAccessToken()),
       productId: existing.productId,
       offerId: 'story_plus_game',
       currency: currency.id,
@@ -649,7 +801,7 @@ async function startServer() {
       },
       createdAt: new Date().toISOString(),
     };
-    createOrderRecord(order);
+    await createOrderRecord(order);
 
     const baseUrl = getPublicBaseUrl(req);
     const session = await stripe.checkout.sessions.create({
@@ -670,7 +822,7 @@ async function startServer() {
       success_url: `${baseUrl}/?page=story-product&checkout=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${baseUrl}${existing.shareUrlPath}`,
     });
-    updateOrderStripeSession(order.id, session.id);
+    await updateOrderStripeSession(order.id, session.id);
     res.json({ mode: 'stripe', checkoutUrl: session.url });
   });
 
@@ -706,7 +858,8 @@ async function startServer() {
   app.post('/api/experiences/:id/generate-scene', async (req, res) => {
     const id = String(req.params.id ?? '').trim();
     const body = (req.body ?? {}) as { token?: string; pageNumber?: number };
-    const existing = getExperienceAuthorized(id, String(body.token ?? ''));
+    const creds = extractAuthCreds(req, body.token);
+    const existing = await getExperienceAuthorized(id, creds);
     if (!existing) {
       res.status(403).json({ error: 'رابط الوصول غير صالح.' });
       return;
@@ -727,10 +880,14 @@ async function startServer() {
         child: existing.child,
       });
 
-      const updated = updateExperienceAssets(existing.id, existing.accessToken, {
+      const updated = await updateExperienceAssets(existing.id, creds, {
         pageSceneUrls: { [String(page.pageNumber)]: result.sceneUrl },
       });
-      res.json({ sceneUrl: result.sceneUrl, model: result.model, experience: updated });
+      res.json({
+        sceneUrl: result.sceneUrl,
+        model: result.model,
+        experience: updated ? redactExperienceForList(updated) : null,
+      });
     } catch (err) {
       const mapped = mapGeminiErrorToArabic(err);
       res.status(mapped.status).json({ error: mapped.messageAr });
@@ -741,7 +898,8 @@ async function startServer() {
   app.post('/api/experiences/:id/audio', async (req, res) => {
     const id = String(req.params.id ?? '').trim();
     const body = (req.body ?? {}) as { token?: string; pageNumber?: number; textOverride?: string };
-    const existing = getExperienceAuthorized(id, String(body.token ?? ''));
+    const creds = extractAuthCreds(req, body.token);
+    const existing = await getExperienceAuthorized(id, creds);
     if (!existing) {
       res.status(403).json({ error: 'رابط الوصول غير صالح.' });
       return;
@@ -750,7 +908,11 @@ async function startServer() {
     const pageNum = Math.min(4, Math.max(1, Number(body.pageNumber) || 1));
     const existingAudio = existing.pageAudioUrls[String(pageNum)];
     if (existingAudio) {
-      res.json({ audioUrl: existingAudio, cached: true, experience: existing });
+      res.json({
+        audioUrl: existingAudio,
+        cached: true,
+        experience: redactExperienceForList(existing),
+      });
       return;
     }
 
@@ -764,10 +926,14 @@ async function startServer() {
         cachePrefix: `audio_${existing.id}_p${pageNum}`,
         textAr: narrationText,
       });
-      const updated = updateExperienceAssets(existing.id, existing.accessToken, {
+      const updated = await updateExperienceAssets(existing.id, creds, {
         pageAudioUrls: { [String(pageNum)]: result.audioUrl },
       });
-      res.json({ audioUrl: result.audioUrl, cached: false, experience: updated });
+      res.json({
+        audioUrl: result.audioUrl,
+        cached: false,
+        experience: updated ? redactExperienceForList(updated) : null,
+      });
     } catch (err) {
       const mapped = mapGeminiErrorToArabic(err);
       res.status(mapped.status).json({ error: mapped.messageAr });
@@ -945,6 +1111,12 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -966,10 +1138,13 @@ async function startServer() {
   });
 }
 
-// Keep adjustParentCredits imported for future refund/credit utilities
-void adjustParentCredits;
+const isDirectEntry =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (isDirectEntry) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
+

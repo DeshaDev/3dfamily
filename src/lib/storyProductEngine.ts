@@ -13,6 +13,8 @@ export type MarketCurrencyId = 'SAR' | 'AED' | 'EGP' | 'USD';
 
 export type PaymentStatus = 'paid' | 'credit_redeemed' | 'demo_preview';
 
+export type StorySource = 'ai' | 'template' | 'fallback_timeout' | 'fallback_error';
+
 export interface MarketCurrency {
   id: MarketCurrencyId;
   code: MarketCurrencyId;
@@ -178,6 +180,11 @@ export interface PurchasedExperience {
   titleAr: string;
   learningGoalAr: string;
   isCustomPersonalized: boolean;
+  /** Explicit provenance so the parent is ALWAYS told if AI timed out and fell back to the template engine */
+  storySource: StorySource;
+  storySourceNoteAr?: string;
+  /** When true, ExperiencePlayerModal automatically renders child-in-scene illustrations */
+  autoGenerateChildScenes?: boolean;
   child: ChildProfile;
   createdAt: string;
   shareUrlPath: string;
@@ -1160,6 +1167,9 @@ export function createPurchasedExperience(params: {
   offerId: OfferTierId;
   child: ChildProfile;
   learningGoal: string;
+  storySource?: StorySource;
+  storySourceNoteAr?: string;
+  autoGenerateChildScenes?: boolean;
   storyPages?: readonly PersonalizedStoryPage[];
   customScenarios?: readonly CustomGameScenario[];
   pageSceneUrls?: Record<string, string>;
@@ -1172,12 +1182,14 @@ export function createPurchasedExperience(params: {
   const offer = getOfferById(params.offerId);
   const currency = params.currency ?? 'SAR';
   const priceInfo = getOfferPriceForCurrency(offer.id, currency);
-  const suffix =
-    params.randomSuffix ?? Math.random().toString(36).slice(2, 6).toUpperCase();
+  const randomHex = (byteCount: number): string => {
+    const bytes = new Uint8Array(byteCount);
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  };
+  const suffix = params.randomSuffix ?? randomHex(3).toUpperCase();
   const id = params.id ?? `EXP-${suffix}`;
-  const accessToken =
-    params.accessToken ??
-    `${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`;
+  const accessToken = params.accessToken ?? randomHex(16);
   const goal = params.learningGoal.trim() || product.defaultGoalAr;
   const customized = isGoalCustomized(product.id, goal);
   const cleanChild: ChildProfile = { ...params.child, name: params.child.name.trim() };
@@ -1214,6 +1226,12 @@ export function createPurchasedExperience(params: {
     titleAr: formatProductTitleForChild(product, cleanChild, goal),
     learningGoalAr: goal,
     isCustomPersonalized: customized,
+    storySource: params.storySource ?? 'template',
+    storySourceNoteAr: params.storySourceNoteAr,
+    autoGenerateChildScenes:
+      typeof params.autoGenerateChildScenes === 'boolean'
+        ? params.autoGenerateChildScenes
+        : Boolean(cleanChild.hasCharacter25d),
     child: cleanChild,
     createdAt: (params.now ?? new Date()).toISOString(),
     shareUrlPath: `/?page=story-product&exp=${encodeURIComponent(id)}&token=${encodeURIComponent(accessToken)}`,

@@ -8,7 +8,7 @@ import type {
   PersonalizedStoryPage,
   ProductTemplateId,
 } from '../lib/storyProductEngine.ts';
-import { resolveSafeMediaPath, saveMediaBuffer } from './database.ts';
+import { getMediaBlob, saveMediaBuffer } from './database.ts';
 
 const TEXT_STORY_MODEL = 'gemini-4-hydrogen';
 const CHARACTER_25D_MODEL = 'gemini-nano-banana-3';
@@ -236,20 +236,26 @@ function parseDataUrl(dataUrl: string): { mimeType: string; data: string } | nul
 }
 
 /**
- * Loads an image from either a data URL, `/api/media/...`, or workspace local asset path
+ * Loads an image from either a data URL, `/api/media/...` (stored in DB), or workspace local asset path
  * so it can be passed as inlineData reference to Gemini image generation.
  */
-export function loadReferenceImageForAI(imageUrl: string): { mimeType: string; data: string } | null {
+export async function loadReferenceImageForAI(
+  imageUrl: string,
+): Promise<{ mimeType: string; data: string } | null> {
   if (!imageUrl) return null;
   if (imageUrl.startsWith('data:image/')) {
     return parseDataUrl(imageUrl);
   }
 
-  let filePath: string | null = null;
   if (imageUrl.startsWith('/api/media/')) {
     const filename = imageUrl.slice('/api/media/'.length);
-    filePath = resolveSafeMediaPath(filename);
-  } else if (imageUrl.startsWith('/src/assets/') || imageUrl.startsWith('/assets/')) {
+    const blob = await getMediaBlob(filename);
+    if (!blob) return null;
+    return { mimeType: blob.mimeType, data: blob.data.toString('base64') };
+  }
+
+  let filePath: string | null = null;
+  if (imageUrl.startsWith('/src/assets/') || imageUrl.startsWith('/assets/')) {
     const rel = imageUrl.startsWith('/assets/') ? `public${imageUrl}` : imageUrl.slice(1);
     const base = path.resolve(process.cwd());
     const resolved = path.resolve(base, rel);
@@ -310,7 +316,7 @@ export async function transformChildPhotoTo25DAI(params: {
       const mime = part.inlineData.mimeType ?? 'image/png';
       const ext = mime.includes('jpeg') ? 'jpg' : mime.includes('webp') ? 'webp' : 'png';
       const buffer = Buffer.from(part.inlineData.data, 'base64');
-      const savedUrl = saveMediaBuffer(`char25d_${params.childName}`, ext, buffer);
+      const savedUrl = await saveMediaBuffer(`char25d_${params.childName}`, ext, buffer);
       return { character25dUrl: savedUrl, model: CHARACTER_25D_MODEL };
     }
   }
@@ -333,7 +339,7 @@ export async function generateSceneWithChildCharacterAI(params: {
   }
 
   const refUrl = params.child.character25dUrl || params.child.avatarUrl;
-  const refImage = loadReferenceImageForAI(refUrl);
+  const refImage = await loadReferenceImageForAI(refUrl);
   const ai = getAiClient();
 
   const genderEn = params.child.gender === 'girl' ? 'girl' : 'boy';
@@ -363,7 +369,7 @@ export async function generateSceneWithChildCharacterAI(params: {
       const mime = part.inlineData.mimeType ?? 'image/png';
       const ext = mime.includes('jpeg') ? 'jpg' : mime.includes('webp') ? 'webp' : 'png';
       const buffer = Buffer.from(part.inlineData.data, 'base64');
-      const savedUrl = saveMediaBuffer(
+      const savedUrl = await saveMediaBuffer(
         `scene_${params.experienceId}_p${params.pageNumber}`,
         ext,
         buffer,
@@ -418,7 +424,7 @@ export async function generateSavedArabicNarrationAI(params: {
   for (const part of response.candidates?.[0]?.content?.parts ?? []) {
     if (part.inlineData?.data) {
       const wavBuffer = Buffer.from(part.inlineData.data, 'base64');
-      const audioUrl = saveMediaBuffer(params.cachePrefix, 'wav', wavBuffer);
+      const audioUrl = await saveMediaBuffer(params.cachePrefix, 'wav', wavBuffer);
       return { audioUrl, model: ARABIC_TTS_MODEL };
     }
   }

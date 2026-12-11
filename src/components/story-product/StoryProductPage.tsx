@@ -57,15 +57,22 @@ interface StoryProductPageProps {
 const STORAGE_PROFILE_KEY_ID = 'hikaya_server_profile_key_v2';
 const STORAGE_CURRENCY_KEY = 'hikaya_market_currency_v2';
 
+function generateCryptoProfileKey(): string {
+  const bytes = new Uint8Array(16);
+  window.crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `prof_${hex}`;
+}
+
 function getOrCreateProfileKey(): string {
   try {
     const existing = window.localStorage.getItem(STORAGE_PROFILE_KEY_ID);
-    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) return existing;
-    const fresh = `prof_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+    if (existing && /^[a-zA-Z0-9_-]{24,96}$/.test(existing)) return existing;
+    const fresh = generateCryptoProfileKey();
     window.localStorage.setItem(STORAGE_PROFILE_KEY_ID, fresh);
     return fresh;
   } catch {
-    return `prof_${Math.random().toString(36).slice(2, 12)}`;
+    return generateCryptoProfileKey();
   }
 }
 
@@ -154,6 +161,7 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
   const [avatarLabel, setAvatarLabel] = useState<string>(DEFAULT_CHILD.avatarLabel);
   const [hasCustomPhoto, setHasCustomPhoto] = useState<boolean>(false);
   const [hasCharacter25d, setHasCharacter25d] = useState<boolean>(true);
+  const [autoGenerateChildScenes, setAutoGenerateChildScenes] = useState<boolean>(false);
   const [learningGoal, setLearningGoal] = useState<string>(
     FLAGSHIP_STORE_PRODUCTS[0].defaultGoalAr,
   );
@@ -182,6 +190,9 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
 
   // Active opened experience (can come from server library OR cross-device deep link!)
   const [activeExperience, setActiveExperience] = useState<PurchasedExperience | null>(null);
+  const [activeAccessToken, setActiveAccessToken] = useState<string | undefined>(
+    initialExperienceToken ?? undefined,
+  );
   const [sharedLinkError, setSharedLinkError] = useState<string | null>(null);
   const [copiedExpId, setCopiedExpId] = useState<string | null>(null);
 
@@ -196,14 +207,16 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
     }
   }, [currencyId]);
 
-  // 1) Fetch server payment & AI configuration + server-stored parent profile/experiences
+  // 1) Fetch server payment & AI configuration + server-stored parent profile/experiences (via X-Profile-Key header)
   useEffect(() => {
     let active = true;
     (async () => {
       try {
         const [cfgRes, profRes] = await Promise.all([
           fetch('/api/config/payments'),
-          fetch(`/api/profile/${encodeURIComponent(profileKey)}`),
+          fetch('/api/profile', {
+            headers: { 'X-Profile-Key': profileKey },
+          }),
         ]);
         if (!active) return;
 
@@ -218,7 +231,6 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
 
         if (profRes.ok) {
           const data = (await profRes.json()) as {
-            profileKey: string;
             profile: ChildProfile | null;
             prepaidCredits: number;
             experiences: PurchasedExperience[];
@@ -256,6 +268,7 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
         const token = initialExperienceToken ?? '';
         const res = await fetch(
           `/api/experiences/${encodeURIComponent(initialExperienceId)}?token=${encodeURIComponent(token)}`,
+          { headers: { 'X-Profile-Key': profileKey } },
         );
         if (!active) return;
         if (!res.ok) {
@@ -267,6 +280,7 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
         }
         const data = (await res.json()) as { experience: PurchasedExperience };
         setSharedLinkError(null);
+        setActiveAccessToken(token || undefined);
         setActiveExperience(data.experience);
         setExperiences((prev) =>
           prev.some((e) => e.id === data.experience.id) ? prev : [data.experience, ...prev],
@@ -278,7 +292,7 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
     return () => {
       active = false;
     };
-  }, [initialExperienceId, initialExperienceToken]);
+  }, [initialExperienceId, initialExperienceToken, profileKey]);
 
   // 3) Verify real Stripe Checkout session upon redirect return
   useEffect(() => {
@@ -448,9 +462,10 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
       }
       setCharacter25dUrl(data.character25dUrl);
       setHasCharacter25d(true);
+      setAutoGenerateChildScenes(true);
       setAvatarLabel(`شخصية ${draftChild.name} (2.5D مرسومة)`);
       setTransformNotice(
-        `تم تحويل صورة ${draftChild.name} فعلياً إلى شخصية 2.5D وحفظها على الخادم لاستخدامها داخل مشاهد القصة!`,
+        `تم تحويل صورة ${draftChild.name} فعلياً إلى شخصية 2.5D وحفظها على الخادم، وتم تفعيل خيار دمجها تلقائياً داخل مشاهد القصة!`,
       );
     } catch {
       setTransformError('تعذّر الاتصال بالخادم لتحويل الصورة.');
@@ -524,19 +539,20 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
   const openFulfilledExperience = (
     exp: PurchasedExperience,
     nextCredits: number,
-    nextProfileKey: string,
   ) => {
-    setProfileKey(nextProfileKey);
     setSavedProfile(exp.child);
     setExperiences((prev) => [exp, ...prev.filter((item) => item.id !== exp.id)]);
     setPrepaidCredits(nextCredits);
     setUsePrepaidCredit(nextCredits > 0);
     setPendingPreviewOrder(null);
+    setActiveAccessToken(exp.accessToken || undefined);
     setActiveExperience(exp);
-    try {
-      window.history.replaceState(null, '', exp.shareUrlPath);
-    } catch {
-      // Ignore history API issues
+    if (exp.shareUrlPath) {
+      try {
+        window.history.replaceState(null, '', exp.shareUrlPath);
+      } catch {
+        // Ignore history API issues
+      }
     }
   };
 
@@ -560,14 +576,17 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
       const consumingCredit = usePrepaidCredit && prepaidCredits > 0;
       const res = await fetch('/api/checkout/create-session', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Profile-Key': profileKey,
+        },
         body: JSON.stringify({
-          profileKey,
           productId: selectedProductId,
           offerId: consumingCredit ? 'story_plus_game' : selectedOfferId,
           currency: currencyId,
           child: draftChild,
           learningGoal: learningGoal.trim(),
+          autoGenerateChildScenes,
           usePrepaidCredit: consumingCredit,
         }),
       });
@@ -579,7 +598,6 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
         messageAr?: string;
         experience?: PurchasedExperience;
         prepaidCredits?: number;
-        profileKey?: string;
         error?: string;
       };
 
@@ -589,7 +607,6 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
       }
 
       if (data.mode === 'stripe' && data.checkoutUrl) {
-        // Real Stripe Checkout redirect!
         window.location.href = data.checkoutUrl;
         return;
       }
@@ -598,7 +615,6 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
         openFulfilledExperience(
           data.experience,
           data.prepaidCredits ?? prepaidCredits,
-          data.profileKey ?? profileKey,
         );
         return;
       }
@@ -626,13 +642,15 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
     try {
       const res = await fetch('/api/checkout/demo-fulfill', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Profile-Key': profileKey,
+        },
         body: JSON.stringify({ orderId: pendingPreviewOrder.orderId }),
       });
       const data = (await res.json()) as {
         experience?: PurchasedExperience;
         prepaidCredits?: number;
-        profileKey?: string;
         error?: string;
       };
       if (!res.ok || !data.experience) {
@@ -642,7 +660,6 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
       openFulfilledExperience(
         data.experience,
         data.prepaidCredits ?? prepaidCredits,
-        data.profileKey ?? profileKey,
       );
     } catch {
       setFormError('تعذّر الاتصال بالخادم.');
@@ -652,15 +669,20 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
   };
 
   const handleExperienceUpdated = (updated: PurchasedExperience) => {
-    setActiveExperience((curr) => (curr?.id === updated.id ? updated : curr));
-    setExperiences((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    setActiveExperience((curr) => (curr?.id === updated.id ? { ...curr, ...updated } : curr));
+    setExperiences((prev) =>
+      prev.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)),
+    );
   };
 
   const handleUnlockGameUpgrade = async (exp: PurchasedExperience) => {
     const res = await fetch(`/api/experiences/${encodeURIComponent(exp.id)}/upgrade-game`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: exp.accessToken, currency: currencyId }),
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Profile-Key': profileKey,
+      },
+      body: JSON.stringify({ token: activeAccessToken || exp.accessToken, currency: currencyId }),
     });
     const data = (await res.json()) as {
       mode?: string;
@@ -677,10 +699,28 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
   };
 
   const handleCopyListLink = async (exp: PurchasedExperience) => {
+    let pathToCopy = exp.shareUrlPath;
+    if (!pathToCopy) {
+      try {
+        const res = await fetch(`/api/experiences/${encodeURIComponent(exp.id)}/share-link`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Profile-Key': profileKey,
+          },
+          body: JSON.stringify({ token: activeAccessToken }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { shareUrlPath?: string };
+          pathToCopy = data.shareUrlPath ?? '';
+        }
+      } catch {
+        // Ignore network failure
+      }
+    }
+    if (!pathToCopy) return;
     const fullUrl =
-      typeof window !== 'undefined'
-        ? `${window.location.origin}${exp.shareUrlPath}`
-        : exp.shareUrlPath;
+      typeof window !== 'undefined' ? `${window.location.origin}${pathToCopy}` : pathToCopy;
     try {
       await navigator.clipboard.writeText(fullUrl);
     } catch {
@@ -1422,6 +1462,22 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
                         )}
                       </div>
                     )}
+
+                    {/* Explicit opt-in for automatic child-in-scene AI rendering */}
+                    <label className="flex items-start gap-2.5 p-3.5 rounded-xl bg-stone-50 border border-stone-200/80 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoGenerateChildScenes}
+                        onChange={(e) => setAutoGenerateChildScenes(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 accent-[#0F766E]"
+                      />
+                      <span className="text-xs text-slate-700 leading-relaxed">
+                        <strong className="text-slate-950">
+                          توليد مشاهد القصة بدمج شخصية {draftChild.name} تلقائياً عند الفتح (اختياري)
+                        </strong>{' '}
+                        — بدون تفعيل هذا الخيار ستظهر رسوم القصة المخصّصة لكل صفحة فوراً، مع إمكانية دمج الشخصية لاحقاً بضغطة زر.
+                      </span>
+                    </label>
                   </div>
                 </div>
 
@@ -2040,6 +2096,8 @@ export const StoryProductPage: React.FC<StoryProductPageProps> = ({
       {activeExperience && (
         <ExperiencePlayerModal
           experience={activeExperience}
+          profileKey={profileKey}
+          accessToken={activeAccessToken}
           allPurchasedProductIds={experiences.map((e) => e.productId)}
           remainingCredits={prepaidCredits}
           geminiConfigured={geminiConfigured}

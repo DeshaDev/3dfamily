@@ -27,6 +27,8 @@ import { EducationalMiniGames } from './EducationalMiniGames';
 
 interface ExperiencePlayerModalProps {
   experience: PurchasedExperience;
+  profileKey: string;
+  accessToken?: string;
   allPurchasedProductIds: readonly ProductTemplateId[];
   remainingCredits: number;
   geminiConfigured: boolean;
@@ -40,6 +42,8 @@ type PlayerTab = 'story' | 'game' | 'summary';
 
 export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
   experience,
+  profileKey,
+  accessToken,
   allPurchasedProductIds,
   remainingCredits,
   geminiConfigured,
@@ -60,8 +64,18 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
 
   // Child-in-scene AI illustration generation state
   const [isGeneratingScene, setIsGeneratingScene] = useState(false);
+  const [generatingAllProgress, setGeneratingAllProgress] = useState<string | null>(null);
   const [sceneError, setSceneError] = useState<string | null>(null);
+  const [isRetryingStory, setIsRetryingStory] = useState(false);
+  const [retryStoryError, setRetryStoryError] = useState<string | null>(null);
   const [isUpgradingGame, setIsUpgradingGame] = useState(false);
+  const autoAttemptedPagesRef = useRef<Set<number>>(new Set());
+
+  const effectiveToken = accessToken || experience.accessToken || undefined;
+  const authHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Profile-Key': profileKey,
+  };
 
   const product = getProductById(experience.productId);
   const currency = getCurrencyById(experience.currency);
@@ -127,13 +141,12 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
     gameMaxScore?: number;
     chosenStoryBranch?: 'a' | 'b';
   }) => {
-    // Optimistically update UI, then persist to SQLite on server
     onExperienceUpdated({ ...experience, ...patch });
     try {
       const res = await fetch(`/api/experiences/${encodeURIComponent(experience.id)}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: experience.accessToken, ...patch }),
+        headers: authHeaders,
+        body: JSON.stringify({ token: effectiveToken, ...patch }),
       });
       if (res.ok) {
         const data = (await res.json()) as { experience?: PurchasedExperience };
@@ -176,9 +189,9 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
     try {
       const res = await fetch(`/api/experiences/${encodeURIComponent(experience.id)}/audio`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({
-          token: experience.accessToken,
+          token: effectiveToken,
           pageNumber: rawPage.pageNumber,
           textOverride: `${rawPage.headingAr}. ${currentPageBodyAr}`,
         }),
@@ -219,7 +232,7 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
     window.speechSynthesis.speak(utterance);
   };
 
-  const handleGenerateChildInScene = async () => {
+  const generateSceneForPageNumber = async (targetPageNum: number): Promise<boolean> => {
     setSceneError(null);
     setIsGeneratingScene(true);
     try {
@@ -227,10 +240,10 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
         `/api/experiences/${encodeURIComponent(experience.id)}/generate-scene`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({
-            token: experience.accessToken,
-            pageNumber: rawPage.pageNumber,
+            token: effectiveToken,
+            pageNumber: targetPageNum,
           }),
         },
       );
@@ -244,15 +257,72 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
           data.error ??
             'تعذّر دمج شخصية الطفل في هذا المشهد حالياً. تأكد من تفعيل Gemini API في Settings > Secrets.',
         );
-        return;
+        return false;
       }
       if (data.experience) {
         onExperienceUpdated(data.experience);
       }
+      return true;
     } catch {
       setSceneError('تعذّر الاتصال بالخادم لتوليد المشهد.');
+      return false;
     } finally {
       setIsGeneratingScene(false);
+    }
+  };
+
+  const handleGenerateChildInScene = async () => {
+    await generateSceneForPageNumber(rawPage.pageNumber);
+  };
+
+  const handleGenerateAllChildScenes = async () => {
+    setSceneError(null);
+    for (const p of pages) {
+      if (experience.pageSceneUrls?.[String(p.pageNumber)]) continue;
+      setGeneratingAllProgress(`جارٍ رسم مشهد الصفحة ${p.pageNumber} من ${pages.length}...`);
+      const ok = await generateSceneForPageNumber(p.pageNumber);
+      if (!ok) break;
+    }
+    setGeneratingAllProgress(null);
+  };
+
+  // Automatic child-in-scene generation when parent opted in (e.g. after 2.5D photo transform)
+  useEffect(() => {
+    if (
+      activeTab === 'story' &&
+      experience.autoGenerateChildScenes &&
+      geminiConfigured &&
+      !hasCustomChildScene &&
+      !isGeneratingScene &&
+      !autoAttemptedPagesRef.current.has(rawPage.pageNumber)
+    ) {
+      autoAttemptedPagesRef.current.add(rawPage.pageNumber);
+      void generateSceneForPageNumber(rawPage.pageNumber);
+    }
+  }, [activeTab, rawPage.pageNumber, experience.autoGenerateChildScenes, geminiConfigured, hasCustomChildScene]);
+
+  const handleRetryAiStory = async () => {
+    setRetryStoryError(null);
+    setIsRetryingStory(true);
+    try {
+      const res = await fetch(
+        `/api/experiences/${encodeURIComponent(experience.id)}/regenerate-story`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ token: effectiveToken }),
+        },
+      );
+      const data = (await res.json()) as { experience?: PurchasedExperience; error?: string };
+      if (!res.ok || !data.experience) {
+        setRetryStoryError(data.error ?? 'تعذّر إعادة توليد القصة بالذكاء الاصطناعي حالياً.');
+        return;
+      }
+      onExperienceUpdated(data.experience);
+    } catch {
+      setRetryStoryError('تعذّر الاتصال بالخادم لإعادة التوليد.');
+    } finally {
+      setIsRetryingStory(false);
     }
   };
 
@@ -269,10 +339,28 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
   };
 
   const handleCopyShareLink = async () => {
+    let sharePath = experience.shareUrlPath;
+    if (!sharePath) {
+      try {
+        const res = await fetch(
+          `/api/experiences/${encodeURIComponent(experience.id)}/share-link`,
+          {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({ token: effectiveToken }),
+          },
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { shareUrlPath?: string };
+          sharePath = data.shareUrlPath ?? '';
+        }
+      } catch {
+        // Ignore network failure
+      }
+    }
+    if (!sharePath) return;
     const fullUrl =
-      typeof window !== 'undefined'
-        ? `${window.location.origin}${experience.shareUrlPath}`
-        : experience.shareUrlPath;
+      typeof window !== 'undefined' ? `${window.location.origin}${sharePath}` : sharePath;
     try {
       await navigator.clipboard.writeText(fullUrl);
     } catch {
@@ -282,6 +370,9 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
     window.setTimeout(() => setCopiedLink(false), 2200);
   };
 
+  const isFallbackStory =
+    experience.storySource === 'fallback_timeout' || experience.storySource === 'fallback_error';
+  const generatedSceneCount = Object.keys(experience.pageSceneUrls ?? {}).length;
   const childPortraitUrl = experience.child.character25dUrl || experience.child.avatarUrl;
 
   return (
@@ -413,9 +504,51 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
 
         {/* Body */}
         <div className="p-5 sm:p-7 overflow-y-auto flex-1 space-y-6">
+          {/* Transparent Notice Whenever AI Fallback Occurred (NEVER silently hide fallback!) */}
+          {isFallbackStory && (
+            <div
+              data-testid="fallback-story-notice"
+              className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="space-y-1">
+                <p className="text-xs font-bold text-amber-950">
+                  تنويه شفاف: تم إنشاء هذه النسخة بالمحرّك التربوي البديل
+                </p>
+                <p className="text-xs text-amber-900 leading-relaxed">
+                  {experience.storySourceNoteAr ??
+                    'لم يكتمل التوليد المخصص بالذكاء الاصطناعي في الوقت المحدد، فاستخدم الخادم المحرّك التربوي البديل.'}
+                </p>
+                {retryStoryError && (
+                  <p role="alert" className="text-xs text-red-700 font-medium">
+                    {retryStoryError}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid="retry-ai-story-btn"
+                disabled={isRetryingStory || !geminiConfigured}
+                onClick={handleRetryAiStory}
+                className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-display font-bold text-white bg-amber-900 hover:bg-amber-800 disabled:opacity-50 rounded-xl transition-colors cursor-pointer"
+              >
+                {isRetryingStory ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    <span>جارٍ التوليد المخصص...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>إعادة محاولة التوليد بالذكاء الاصطناعي</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
           {activeTab === 'story' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              {/* Visual Spread — Distinct Scene Per Page + Optional Real AI Child-in-Scene Integration */}
+              {/* Visual Spread — Distinct Scene Per Page + Real AI Child-in-Scene Integration */}
               <div className="lg:col-span-5 space-y-3">
                 <div className="relative aspect-[4/3] rounded-2xl overflow-hidden border border-stone-200 bg-white">
                   <img
@@ -451,37 +584,55 @@ export const ExperiencePlayerModal: React.FC<ExperiencePlayerModalProps> = ({
                   </div>
                 </div>
 
-                {/* Honest Child-in-Scene AI Generation Action */}
+                {/* Honest Child-in-Scene AI Generation Action (Single Page + All 4 Pages) */}
                 <div className="p-3 bg-white border border-stone-200/90 rounded-xl space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-xs text-slate-600">
-                      {hasCustomChildScene
-                        ? `تم رسم هذا المشهد بدمج شخصية ${experience.child.name} وحفظه في التجربة.`
-                        : `هل تريد رسم مشهد الصفحة ${rawPage.pageNumber} مع دمج شخصية ${experience.child.name} داخل المشهد فعلياً؟`}
+                      {generatingAllProgress
+                        ? generatingAllProgress
+                        : hasCustomChildScene
+                          ? `تم رسم هذا المشهد بدمج شخصية ${experience.child.name} وحفظه في قاعدة البيانات.`
+                          : `رسوم القصة جاهزة؛ ويمكنك دمج شخصية ${experience.child.name} داخل هذا المشهد أو داخل الصفحات الأربع كلها.`}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={isGeneratingScene || !geminiConfigured}
-                    onClick={handleGenerateChildInScene}
-                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0F766E] bg-[#0F766E]/8 hover:bg-[#0F766E]/15 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
-                  >
-                    {isGeneratingScene ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                        <span>جارٍ رسم المشهد بشخصية {experience.child.name}...</span>
-                      </>
-                    ) : (
-                      <>
-                        <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>
-                          {hasCustomChildScene
-                            ? `إعادة رسم مشهد الصفحة ${rawPage.pageNumber} بشخصية ${experience.child.name}`
-                            : `ارسم هذا المشهد وادمج شخصية ${experience.child.name} داخله`}
-                        </span>
-                      </>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      data-testid="generate-page-scene-btn"
+                      disabled={isGeneratingScene || Boolean(generatingAllProgress) || !geminiConfigured}
+                      onClick={handleGenerateChildInScene}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0F766E] bg-[#0F766E]/8 hover:bg-[#0F766E]/15 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                    >
+                      {isGeneratingScene ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          <span>جارٍ رسم المشهد...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>
+                            {hasCustomChildScene
+                              ? `إعادة رسم الصفحة ${rawPage.pageNumber}`
+                              : `ادمج ${experience.child.name} هنا`}
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    {generatedSceneCount < pages.length && (
+                      <button
+                        type="button"
+                        data-testid="generate-all-scenes-btn"
+                        disabled={isGeneratingScene || Boolean(generatingAllProgress) || !geminiConfigured}
+                        onClick={handleGenerateAllChildScenes}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-stone-100 hover:bg-stone-200 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-[#0F766E]" aria-hidden="true" />
+                        <span>ارسم الصفحات الـ ٤ كلها</span>
+                      </button>
                     )}
-                  </button>
+                  </div>
                   {!geminiConfigured && (
                     <p className="text-[11px] text-stone-500">
                       توليد المشاهد المدمجة بالشخصية يتطلب تفعيل Gemini API في Settings &gt; Secrets.
