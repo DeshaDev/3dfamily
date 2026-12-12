@@ -64,6 +64,7 @@ export interface StorageRuntimeInfo {
   supabaseConfigured: boolean;
   supabaseSchemaReady?: boolean;
   mediaBucket: string;
+  mediaSigningSecretDedicated: boolean;
   supabaseConfigNote?: string;
 }
 
@@ -1074,6 +1075,8 @@ export function getStorageRuntimeInfo(): StorageRuntimeInfo {
     ? `تم الاتصال بمشروع Supabase وحاوية «${supa.bucket}» الخاصة بنجاح، لكن الجداول الأربعة غير منشأة بعد؛ يعمل التطبيق مؤقتاً بالتخزين المحلي دون تعطل حتى تنفيذ supabase/schema.sql في Supabase SQL Editor.`
     : supa.configNote;
 
+  const mediaSigningSecretDedicated = (process.env.MEDIA_SIGNING_SECRET ?? '').trim().length >= 16;
+
   return {
     engine: usingLiveSupabaseTables ? 'supabase' : 'sqlite_local',
     isDurableForCloudRun: usingLiveSupabaseTables || hasExplicitVolume,
@@ -1081,6 +1084,7 @@ export function getStorageRuntimeInfo(): StorageRuntimeInfo {
     supabaseConfigured: supa.configured,
     ...(supa.configured ? { supabaseSchemaReady: !schemaPending } : {}),
     mediaBucket: supa.bucket,
+    mediaSigningSecretDedicated,
     ...(schemaPendingNote ? { supabaseConfigNote: schemaPendingNote } : {}),
   };
 }
