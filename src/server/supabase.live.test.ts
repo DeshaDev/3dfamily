@@ -29,6 +29,7 @@ import { getProductById } from '../lib/storyProductEngine.ts';
 
 let baseUrl = '';
 let serverHandle: ReturnType<ReturnType<typeof createApiApp>['listen']> | null = null;
+let prevStripeKey: string | undefined;
 
 test.before(async () => {
   const cfg = resolveSupabaseConfig();
@@ -39,6 +40,10 @@ test.before(async () => {
         `Details: ${cfg.configNote ?? 'SUPABASE_URL or SUPABASE_SECRET_KEY is empty.'}`,
     );
   }
+
+  // Isolate Stripe during the live Supabase DB/Storage test so no real Stripe Checkout sessions are created
+  prevStripeKey = process.env.STRIPE_SECRET_KEY;
+  delete process.env.STRIPE_SECRET_KEY;
 
   const app = createApiApp();
   await new Promise<void>((resolve) => {
@@ -55,6 +60,9 @@ test.after(async () => {
     await new Promise<void>((resolve) => serverHandle!.close(() => resolve()));
   }
   await closeDatabase();
+  if (prevStripeKey !== undefined) {
+    process.env.STRIPE_SECRET_KEY = prevStripeKey;
+  }
 });
 
 test('1) Live Supabase connectivity, all 4 schema tables, and Private hikaya-media bucket', async () => {
