@@ -10,19 +10,18 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/storyProductEngine.test.ts src/server/api.integration.test.ts src/game/spriteKeying.test.ts src/lib/characterEngine.test.ts src/lib/stageEngine.test.ts src/game/platformerPhysics.test.ts src/cinema/storyboardEngine.test.ts"
+    "test": "tsx --test src/lib/storyProductEngine.test.ts src/server/api.integration.test.ts src/game/spriteKeying.test.ts src/lib/characterEngine.test.ts src/lib/stageEngine.test.ts src/game/platformerPhysics.test.ts src/cinema/storyboardEngine.test.ts",
+    "test:supabase-live": "tsx --test src/server/supabase.live.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.8.0",
     "@supabase/supabase-js": "^2.120.0",
     "@tailwindcss/vite": "^4.3.3",
-    "@types/pg": "^8.23.1",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
-    "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "stripe": "^23.3.0",

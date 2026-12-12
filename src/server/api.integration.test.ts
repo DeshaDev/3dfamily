@@ -17,9 +17,12 @@ const { createApiApp } = await import('../../server.ts');
 const {
   closeDatabase,
   createSupabaseRepository,
+  isMissingSupabaseTableError,
   isValidSupabaseUrl,
   resolveSupabaseConfig,
   saveMediaBuffer,
+  signMediaUrl,
+  verifySignedMediaRequest,
 } = await import('./database.ts');
 const { getProductById } = await import('../lib/storyProductEngine.ts');
 
@@ -208,13 +211,36 @@ test('checkout ownership, redacted profile listings, tokenized access, progress 
   });
   assert.equal(patchRes.status, 200);
 
-  // 8) Save media blob in DB and verify /api/media serves exact bytes + security headers
+  // 8) Save media blob in DB and verify /api/media requires valid expiring HMAC signature + private cache headers
   const sampleWavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'binary');
   const mediaUrl = await saveMediaBuffer('audio', 'wav', sampleWavBytes);
   assert.ok(mediaUrl.startsWith('/api/media/audio_'));
+  const mediaFilename = mediaUrl.slice('/api/media/'.length);
 
-  const mediaRes = await fetch(`${baseUrl}${mediaUrl}`);
+  // Unsigned request MUST be blocked with HTTP 403
+  const unsignedMediaRes = await fetch(`${baseUrl}${mediaUrl}`);
+  assert.equal(unsignedMediaRes.status, 403);
+
+  // Tampered signature MUST be blocked with HTTP 403
+  const signedMediaUrl = signMediaUrl(mediaUrl, 300);
+  const tamperedMediaUrl = `${signedMediaUrl.slice(0, -1)}${signedMediaUrl.endsWith('0') ? '1' : '0'}`;
+  const tamperedMediaRes = await fetch(`${baseUrl}${tamperedMediaUrl}`);
+  assert.equal(tamperedMediaRes.status, 403);
+
+  // Expired signature MUST be blocked with HTTP 403
+  const parsedSigned = new URL(`http://localhost${signedMediaUrl}`);
+  const expParam = parsedSigned.searchParams.get('exp');
+  const sigParam = parsedSigned.searchParams.get('sig');
+  assert.equal(verifySignedMediaRequest(mediaFilename, expParam, sigParam), true);
+  assert.equal(verifySignedMediaRequest(mediaFilename, expParam, sigParam, Number(expParam) + 10), false);
+  const expiredMediaRes = await fetch(`${baseUrl}${mediaUrl}?exp=1000000000&sig=${sigParam}`);
+  assert.equal(expiredMediaRes.status, 403);
+
+  // Valid signed URL succeeds with strict private no-store caching and exact bytes
+  const mediaRes = await fetch(`${baseUrl}${signedMediaUrl}`);
   assert.equal(mediaRes.status, 200);
+  assert.equal(mediaRes.headers.get('cache-control'), 'private, no-store');
+  assert.equal(mediaRes.headers.get('referrer-policy'), 'no-referrer');
   assert.equal(mediaRes.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(mediaRes.headers.get('content-type'), 'audio/wav');
   const returnedBytes = Buffer.from(await mediaRes.arrayBuffer());
@@ -222,7 +248,7 @@ test('checkout ownership, redacted profile listings, tokenized access, progress 
 
   // Path traversal attempt must be rejected
   const traversalRes = await fetch(`${baseUrl}/api/media/..%2F..%2Fpackage.json`);
-  assert.equal(traversalRes.status, 404);
+  assert.equal(traversalRes.status, 403);
 
   // 9) SIMULATE SERVER RESTART: close DB connection pool/handle and re-open transparently on next request
   await closeDatabase();
@@ -248,18 +274,54 @@ test('checkout ownership, redacted profile listings, tokenized access, progress 
   assert.equal(afterRestartData.experience.gameScore, 4);
   assert.equal(afterRestartData.experience.gameMaxScore, 5);
 
-  const afterRestartMediaRes = await fetch(`${baseUrl}${mediaUrl}`);
+  const afterRestartMediaRes = await fetch(`${baseUrl}${signedMediaUrl}`);
   assert.equal(afterRestartMediaRes.status, 200);
+  assert.equal(afterRestartMediaRes.headers.get('cache-control'), 'private, no-store');
   const afterRestartBytes = Buffer.from(await afterRestartMediaRes.arrayBuffer());
   assert.deepEqual(afterRestartBytes, sampleWavBytes);
 });
 
-test('Supabase config rejects accidentally pasted publishable keys as URL and accepts valid https project URL', () => {
+test('GET /api/health?deep=1 reports unconfigured live Supabase probe cleanly without pretending it is ready', async () => {
+  const res = await fetch(`${baseUrl}/api/health?deep=1`);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as {
+    ok: boolean;
+    storage: { engine: string; mediaBucket: string };
+    liveCheck?: {
+      configured: boolean;
+      reachable: boolean;
+      tablesReady: boolean;
+      bucketName: string;
+      bucketExists: boolean;
+      bucketIsPrivate: boolean;
+      issues: string[];
+    };
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.storage.engine, 'sqlite_local');
+  assert.equal(body.storage.mediaBucket, 'hikaya-media');
+  assert.equal(body.liveCheck?.configured, false);
+  assert.equal(body.liveCheck?.reachable, false);
+  assert.equal(body.liveCheck?.tablesReady, false);
+  assert.equal(body.liveCheck?.bucketName, 'hikaya-media');
+  assert.equal(body.liveCheck?.bucketExists, false);
+  assert.ok((body.liveCheck?.issues.length ?? 0) >= 1);
+});
+
+test('Supabase config rejects accidentally pasted publishable keys, warns on uppercase bucket names like HeroKids, and detects missing table errors', () => {
   assert.equal(isValidSupabaseUrl('sb_publishable_example_not_a_url'), false);
   assert.equal(isValidSupabaseUrl('https://abcdefghijklmno.supabase.co'), true);
+  assert.equal(
+    isMissingSupabaseTableError(
+      new Error("Could not find the table 'public.parent_profiles' in the schema cache"),
+    ),
+    true,
+  );
+  assert.equal(isMissingSupabaseTableError(new Error('network timeout')), false);
 
   const prevUrl = process.env.SUPABASE_URL;
   const prevKey = process.env.SUPABASE_SECRET_KEY;
+  const prevBucket = process.env.SUPABASE_MEDIA_BUCKET;
   try {
     process.env.SUPABASE_URL = 'sb_publishable_wrong_value';
     process.env.SUPABASE_SECRET_KEY = 'sb_secret_dummy_test_value';
@@ -268,14 +330,25 @@ test('Supabase config rejects accidentally pasted publishable keys as URL and ac
     assert.ok(invalidCfg.configNote?.includes('SUPABASE_URL'));
 
     process.env.SUPABASE_URL = 'https://abcdefghijklmno.supabase.co';
+    process.env.SUPABASE_MEDIA_BUCKET = 'HeroKids';
+    const uppercaseBucketCfg = resolveSupabaseConfig();
+    assert.equal(uppercaseBucketCfg.configured, true);
+    assert.equal(uppercaseBucketCfg.bucket, 'hikaya-media');
+    assert.ok(uppercaseBucketCfg.configNote?.includes('HeroKids'));
+    assert.ok(uppercaseBucketCfg.configNote?.includes('hikaya-media'));
+
+    process.env.SUPABASE_MEDIA_BUCKET = 'hikaya-media';
     const validCfg = resolveSupabaseConfig();
     assert.equal(validCfg.configured, true);
     assert.equal(validCfg.bucket, 'hikaya-media');
+    assert.equal(validCfg.configNote, undefined);
   } finally {
     if (prevUrl === undefined) delete process.env.SUPABASE_URL;
     else process.env.SUPABASE_URL = prevUrl;
     if (prevKey === undefined) delete process.env.SUPABASE_SECRET_KEY;
     else process.env.SUPABASE_SECRET_KEY = prevKey;
+    if (prevBucket === undefined) delete process.env.SUPABASE_MEDIA_BUCKET;
+    else process.env.SUPABASE_MEDIA_BUCKET = prevBucket;
   }
 });
 

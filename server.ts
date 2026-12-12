@@ -49,10 +49,16 @@ import {
   redactExperienceForList,
   replaceExperienceStoryContent,
   saveExperienceRecord,
+  signChildProfileMediaUrls,
+  signExperienceMediaUrls,
+  signMediaUrl,
+  stripMediaSignature,
   updateExperienceAssets,
   updateExperienceProgress,
   updateOrderStripeSession,
   upsertParentProfileByHash,
+  verifySignedMediaRequest,
+  verifySupabaseLiveConnection,
   type ExperienceAuthCredentials,
   type StoredOrder,
 } from './src/server/database.ts';
@@ -129,16 +135,18 @@ function sanitizeChildProfile(raw: Partial<ChildProfile> | undefined): ChildProf
   const gender = raw?.gender === 'girl' ? 'girl' : 'boy';
   const ageNum = Number(raw?.age);
   const safeAge = Number.isFinite(ageNum) ? Math.min(12, Math.max(3, Math.round(ageNum))) : 7;
+  const rawAvatar = String(raw?.avatarUrl ?? '').slice(0, 260_000);
+  const rawChar25d = raw?.character25dUrl ? String(raw.character25dUrl).slice(0, 500) : undefined;
   return {
     name: String(raw?.name ?? '').trim().slice(0, 30),
     age: safeAge,
     gender,
     interest: String(raw?.interest ?? '').trim().slice(0, 80) || 'اللعب والاستكشاف',
-    avatarUrl: String(raw?.avatarUrl ?? '').slice(0, 260_000),
+    avatarUrl: rawAvatar ? stripMediaSignature(rawAvatar) : '',
     avatarLabel: String(raw?.avatarLabel ?? 'شخصية الطفل').slice(0, 60),
     hasCustomPhoto: Boolean(raw?.hasCustomPhoto),
     hasCharacter25d: Boolean(raw?.hasCharacter25d),
-    character25dUrl: raw?.character25dUrl ? String(raw.character25dUrl).slice(0, 500) : undefined,
+    character25dUrl: rawChar25d ? stripMediaSignature(rawChar25d) : undefined,
   };
 }
 
@@ -328,24 +336,34 @@ export function createApiApp(): express.Express {
 
   app.use(express.json({ limit: '8mb' }));
 
-  // Serve generated images & WAV narration directly from database media_blobs (survives container restarts)
+  // Serve private child images & Arabic WAV narration ONLY via short-lived HMAC-signed URLs
   app.get('/api/media/:filename', async (req, res) => {
     try {
-      const blob = await getMediaBlob(String(req.params.filename ?? ''));
+      const filename = String(req.params.filename ?? '').trim();
+      if (!verifySignedMediaRequest(filename, req.query.exp, req.query.sig)) {
+        res.status(403).json({
+          error: 'غير مصرّح بتنزيل هذا الملف أو انتهت صلاحية الرابط الموقّع.',
+        });
+        return;
+      }
+      const blob = await getMediaBlob(filename);
       if (!blob) {
         res.status(404).json({ error: 'الملف المطلوب غير موجود.' });
         return;
       }
       res.setHeader('Content-Type', blob.mimeType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
       res.send(blob.data);
     } catch {
       res.status(500).json({ error: 'تعذّر قراءة ملف الوسائط.' });
     }
   });
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (req, res) => {
+    const runDeepCheck = req.query.deep === '1' || req.query.deep === 'true';
+    const liveCheck = runDeepCheck ? await verifySupabaseLiveConnection() : undefined;
     const storage = getStorageRuntimeInfo();
     res.json({
       ok: true,
@@ -354,6 +372,7 @@ export function createApiApp(): express.Express {
       stripeConfigured: Boolean(getStripeClient()),
       database: storage.engine,
       storage,
+      ...(liveCheck ? { liveCheck } : {}),
     });
   });
 
@@ -378,11 +397,12 @@ export function createApiApp(): express.Express {
       const profile = await getParentProfileByHash(keyHash);
       const experiences = await listRedactedExperiencesByProfileHash(keyHash);
       res.json({
-        profile: profile?.child ?? null,
+        profile: profile?.child ? signChildProfileMediaUrls(profile.child) : null,
         prepaidCredits: profile?.prepaidCredits ?? 0,
-        experiences,
+        experiences: experiences.map((e) => signExperienceMediaUrls(e)),
       });
-    } catch {
+    } catch (err) {
+      console.error('GET /api/profile error:', err instanceof Error ? err.message : err);
       res.status(500).json({ error: 'تعذّر تحميل بيانات الحساب حالياً.' });
     }
   };
@@ -402,10 +422,11 @@ export function createApiApp(): express.Express {
       const keyHash = hashProfileKey(profileKey);
       const saved = await upsertParentProfileByHash(keyHash, child);
       res.json({
-        profile: saved.child,
+        profile: signChildProfileMediaUrls(saved.child),
         prepaidCredits: saved.prepaidCredits,
       });
-    } catch {
+    } catch (err) {
+      console.error('PUT /api/profile error:', err instanceof Error ? err.message : err);
       res.status(500).json({ error: 'تعذّر حفظ بيانات الطفل حالياً.' });
     }
   };
@@ -489,7 +510,7 @@ export function createApiApp(): express.Express {
       res.json({
         mode: 'fulfilled',
         orderId: order.id,
-        experience,
+        experience: signExperienceMediaUrls(experience),
         prepaidCredits: updatedProfile?.prepaidCredits ?? 0,
       });
       return;
@@ -596,7 +617,7 @@ export function createApiApp(): express.Express {
     res.json({
       mode: 'fulfilled',
       orderId: order.id,
-      experience,
+      experience: signExperienceMediaUrls(experience),
       prepaidCredits: updatedProfile?.prepaidCredits ?? 0,
     });
   });
@@ -640,7 +661,7 @@ export function createApiApp(): express.Express {
         await markOrderFulfilled(order.id, target.id);
         const profile = await getParentProfileByHash(order.profileKeyHash);
         res.json({
-          experience: upgraded,
+          experience: upgraded ? signExperienceMediaUrls(upgraded) : null,
           prepaidCredits: profile?.prepaidCredits ?? 0,
         });
         return;
@@ -649,7 +670,7 @@ export function createApiApp(): express.Express {
       const experience = await fulfillOrderIntoExperience(order, 'paid');
       const profile = await getParentProfileByHash(order.profileKeyHash);
       res.json({
-        experience,
+        experience: signExperienceMediaUrls(experience),
         prepaidCredits: profile?.prepaidCredits ?? 0,
       });
     } catch (err) {
@@ -670,7 +691,7 @@ export function createApiApp(): express.Express {
       });
       return;
     }
-    res.json({ experience: redactExperienceForList(experience) });
+    res.json({ experience: signExperienceMediaUrls(redactExperienceForList(experience)) });
   });
 
   // Explicit share-link retrieval: ONLY returns tokenized URL when requested by owner or valid token holder
@@ -710,7 +731,7 @@ export function createApiApp(): express.Express {
       res.status(403).json({ error: 'تعذّر تحديث التقدّم: رابط الوصول غير صالح.' });
       return;
     }
-    res.json({ experience: redactExperienceForList(updated) });
+    res.json({ experience: signExperienceMediaUrls(redactExperienceForList(updated)) });
   });
 
   // Retry custom AI story generation if an experience previously fell back due to timeout/error
@@ -744,7 +765,9 @@ export function createApiApp(): express.Express {
         storySource: 'ai',
         storySourceNoteAr: null,
       });
-      res.json({ experience: updated ? redactExperienceForList(updated) : null });
+      res.json({
+        experience: updated ? signExperienceMediaUrls(redactExperienceForList(updated)) : null,
+      });
     } catch (err) {
       const mapped = mapGeminiErrorToArabic(err);
       res.status(mapped.status).json({ error: mapped.messageAr });
@@ -761,7 +784,10 @@ export function createApiApp(): express.Express {
       return;
     }
     if (existing.includesGame) {
-      res.json({ mode: 'fulfilled', experience: redactExperienceForList(existing) });
+      res.json({
+        mode: 'fulfilled',
+        experience: signExperienceMediaUrls(redactExperienceForList(existing)),
+      });
       return;
     }
 
@@ -776,7 +802,7 @@ export function createApiApp(): express.Express {
       });
       res.json({
         mode: 'demo_upgraded',
-        experience: upgraded ? redactExperienceForList(upgraded) : null,
+        experience: upgraded ? signExperienceMediaUrls(redactExperienceForList(upgraded)) : null,
       });
       return;
     }
@@ -847,7 +873,10 @@ export function createApiApp(): express.Express {
         childAge: Number(body.childAge) || 7,
         childGender: body.childGender === 'girl' ? 'girl' : 'boy',
       });
-      res.json(result);
+      res.json({
+        ...result,
+        character25dUrl: signMediaUrl(result.character25dUrl),
+      });
     } catch (err) {
       const mapped = mapGeminiErrorToArabic(err);
       res.status(mapped.status).json({ error: mapped.messageAr });
@@ -884,9 +913,9 @@ export function createApiApp(): express.Express {
         pageSceneUrls: { [String(page.pageNumber)]: result.sceneUrl },
       });
       res.json({
-        sceneUrl: result.sceneUrl,
+        sceneUrl: signMediaUrl(result.sceneUrl),
         model: result.model,
-        experience: updated ? redactExperienceForList(updated) : null,
+        experience: updated ? signExperienceMediaUrls(redactExperienceForList(updated)) : null,
       });
     } catch (err) {
       const mapped = mapGeminiErrorToArabic(err);
@@ -909,9 +938,9 @@ export function createApiApp(): express.Express {
     const existingAudio = existing.pageAudioUrls[String(pageNum)];
     if (existingAudio) {
       res.json({
-        audioUrl: existingAudio,
+        audioUrl: signMediaUrl(existingAudio),
         cached: true,
-        experience: redactExperienceForList(existing),
+        experience: signExperienceMediaUrls(redactExperienceForList(existing)),
       });
       return;
     }
@@ -930,9 +959,9 @@ export function createApiApp(): express.Express {
         pageAudioUrls: { [String(pageNum)]: result.audioUrl },
       });
       res.json({
-        audioUrl: result.audioUrl,
+        audioUrl: signMediaUrl(result.audioUrl),
         cached: false,
-        experience: updated ? redactExperienceForList(updated) : null,
+        experience: updated ? signExperienceMediaUrls(redactExperienceForList(updated)) : null,
       });
     } catch (err) {
       const mapped = mapGeminiErrorToArabic(err);
@@ -952,7 +981,10 @@ export function createApiApp(): express.Express {
         cachePrefix: 'preview_audio',
         textAr: text,
       });
-      res.json(result);
+      res.json({
+        ...result,
+        audioUrl: signMediaUrl(result.audioUrl),
+      });
     } catch (err) {
       const mapped = mapGeminiErrorToArabic(err);
       res.status(mapped.status).json({ error: mapped.messageAr });

@@ -8,7 +8,7 @@ import type {
   PersonalizedStoryPage,
   ProductTemplateId,
 } from '../lib/storyProductEngine.ts';
-import { getMediaBlob, saveMediaBuffer } from './database.ts';
+import { getMediaBlob, saveMediaBuffer, stripMediaSignature } from './database.ts';
 
 const TEXT_STORY_MODEL = 'gemini-4-hydrogen';
 const CHARACTER_25D_MODEL = 'gemini-nano-banana-3';
@@ -248,7 +248,8 @@ export async function loadReferenceImageForAI(
   }
 
   if (imageUrl.startsWith('/api/media/')) {
-    const filename = imageUrl.slice('/api/media/'.length);
+    const canonical = stripMediaSignature(imageUrl);
+    const filename = canonical.slice('/api/media/'.length);
     const blob = await getMediaBlob(filename);
     if (!blob) return null;
     return { mimeType: blob.mimeType, data: blob.data.toString('base64') };

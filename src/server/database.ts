@@ -62,7 +62,20 @@ export interface StorageRuntimeInfo {
   isDurableForCloudRun: boolean;
   mediaStoredInDatabase: boolean;
   supabaseConfigured: boolean;
+  supabaseSchemaReady?: boolean;
+  mediaBucket: string;
   supabaseConfigNote?: string;
+}
+
+export interface SupabaseLiveCheckResult {
+  configured: boolean;
+  reachable: boolean;
+  tablesReady: boolean;
+  missingTables: string[];
+  bucketName: string;
+  bucketExists: boolean;
+  bucketIsPrivate: boolean;
+  issues: string[];
 }
 
 export interface RedactedExperienceSummary
@@ -78,6 +91,7 @@ export interface ExperienceAuthCredentials {
 
 const SAFE_MEDIA_FILE_REGEX = /^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|wav)$/;
 const STRONG_PROFILE_KEY_REGEX = /^[a-zA-Z0-9_-]{24,96}$/;
+const DEFAULT_MEDIA_URL_TTL_SECONDS = 3600;
 
 const MIME_BY_EXT: Record<string, string> = {
   png: 'image/png',
@@ -86,6 +100,104 @@ const MIME_BY_EXT: Record<string, string> = {
   webp: 'image/webp',
   wav: 'audio/wav',
 };
+
+// Ephemeral fallback key when no server secret env var is set (local tests/preview without secrets)
+const EPHEMERAL_MEDIA_SIGNING_KEY = crypto.randomBytes(32);
+
+function getMediaSigningKey(): Buffer {
+  const explicit = (process.env.MEDIA_SIGNING_SECRET ?? '').trim();
+  if (explicit.length >= 16) {
+    return crypto.createHash('sha256').update(`media-sign:${explicit}`, 'utf8').digest();
+  }
+  const serverSecret = (
+    process.env.SUPABASE_SECRET_KEY ??
+    process.env.SUPABASE_SERVICE_ROLE_KEY ??
+    process.env.GEMINI_API_KEY ??
+    ''
+  ).trim();
+  if (serverSecret.length >= 12) {
+    return crypto.createHash('sha256').update(`media-sign:${serverSecret}`, 'utf8').digest();
+  }
+  return EPHEMERAL_MEDIA_SIGNING_KEY;
+}
+
+/**
+ * Strips query parameters (?exp=...&sig=...) from `/api/media/...` URLs so DB always stores canonical paths.
+ */
+export function stripMediaSignature(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith('/api/media/')) return trimmed;
+  const qIdx = trimmed.indexOf('?');
+  return qIdx === -1 ? trimmed : trimmed.slice(0, qIdx);
+}
+
+function computeMediaHmac(filename: string, expUnixSec: number): string {
+  return crypto
+    .createHmac('sha256', getMediaSigningKey())
+    .update(`${filename}:${expUnixSec}`, 'utf8')
+    .digest('hex');
+}
+
+/**
+ * Produces a short-lived HMAC-signed URL for `/api/media/<filename>` so private child media
+ * cannot be fetched without server-issued authorization.
+ */
+export function signMediaUrl(rawUrl: string, ttlSeconds = DEFAULT_MEDIA_URL_TTL_SECONDS): string {
+  const canonical = stripMediaSignature(rawUrl);
+  if (!canonical.startsWith('/api/media/')) return rawUrl;
+  const filename = canonical.slice('/api/media/'.length);
+  if (!SAFE_MEDIA_FILE_REGEX.test(filename)) return rawUrl;
+  const exp = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(ttlSeconds));
+  const sig = computeMediaHmac(filename, exp);
+  return `/api/media/${filename}?exp=${exp}&sig=${sig}`;
+}
+
+export function verifySignedMediaRequest(
+  filename: string,
+  expParam: unknown,
+  sigParam: unknown,
+  nowUnixSec = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!SAFE_MEDIA_FILE_REGEX.test(filename)) return false;
+  const expStr = typeof expParam === 'string' ? expParam.trim() : '';
+  const sigStr = typeof sigParam === 'string' ? sigParam.trim() : '';
+  if (!/^\d{9,12}$/.test(expStr) || !/^[a-f0-9]{64}$/i.test(sigStr)) return false;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp < nowUnixSec) return false;
+  const expected = computeMediaHmac(filename, exp);
+  return tokensMatch(expected, sigStr.toLowerCase());
+}
+
+export function signChildProfileMediaUrls(child: ChildProfile): ChildProfile {
+  return {
+    ...child,
+    avatarUrl: child.avatarUrl ? signMediaUrl(child.avatarUrl) : child.avatarUrl,
+    character25dUrl: child.character25dUrl ? signMediaUrl(child.character25dUrl) : undefined,
+  };
+}
+
+export function signExperienceMediaUrls<
+  T extends {
+    child: ChildProfile;
+    pageSceneUrls: Record<string, string>;
+    pageAudioUrls: Record<string, string>;
+  },
+>(exp: T): T {
+  const signedScenes: Record<string, string> = {};
+  for (const [k, v] of Object.entries(exp.pageSceneUrls ?? {})) {
+    signedScenes[k] = v ? signMediaUrl(v) : v;
+  }
+  const signedAudio: Record<string, string> = {};
+  for (const [k, v] of Object.entries(exp.pageAudioUrls ?? {})) {
+    signedAudio[k] = v ? signMediaUrl(v) : v;
+  }
+  return {
+    ...exp,
+    child: signChildProfileMediaUrls(exp.child),
+    pageSceneUrls: signedScenes,
+    pageAudioUrls: signedAudio,
+  };
+}
 
 export function isValidProfileKey(key: string): boolean {
   return STRONG_PROFILE_KEY_REGEX.test(key.trim());
@@ -149,10 +261,15 @@ export function resolveSupabaseConfig(): {
     ''
   ).trim();
   const rawBucket = (process.env.SUPABASE_MEDIA_BUCKET ?? 'hikaya-media').trim();
-  const bucket = /^[a-z0-9][a-z0-9-_]{1,61}$/.test(rawBucket) ? rawBucket : 'hikaya-media';
+  const validLowercaseBucket = /^[a-z0-9][a-z0-9-_]{1,61}$/.test(rawBucket);
+  const bucket = validLowercaseBucket ? rawBucket : 'hikaya-media';
+  const bucketWarning =
+    rawBucket && !validLowercaseBucket
+      ? `اسم الحاوية SUPABASE_MEDIA_BUCKET («${rawBucket}») يحتوي أحرفاً غير صالحة؛ تم اعتماد «hikaya-media» (أحرف إنجليزية صغيرة فقط).`
+      : undefined;
 
   if (!url && !secretKey) {
-    return { url: '', secretKey: '', bucket, configured: false };
+    return { url: '', secretKey: '', bucket, configured: false, configNote: bucketWarning };
   }
   if (!isValidSupabaseUrl(url)) {
     return {
@@ -173,7 +290,111 @@ export function resolveSupabaseConfig(): {
       configNote: 'SUPABASE_SECRET_KEY غير مضاف في Settings > Secrets.',
     };
   }
-  return { url, secretKey, bucket, configured: true };
+  return { url, secretKey, bucket, configured: true, configNote: bucketWarning };
+}
+
+/**
+ * Actually connects to the live Supabase project to verify reachability, required tables
+ * from supabase/schema.sql, and that the private media bucket exists with public === false.
+ */
+export async function verifySupabaseLiveConnection(): Promise<SupabaseLiveCheckResult> {
+  const cfg = resolveSupabaseConfig();
+  const issues: string[] = [];
+  if (cfg.configNote) issues.push(cfg.configNote);
+
+  if (!cfg.configured) {
+    if (!cfg.configNote) {
+      issues.push('متغيرات SUPABASE_URL و SUPABASE_SECRET_KEY غير مضافة بعد في Settings > Secrets.');
+    }
+    return {
+      configured: false,
+      reachable: false,
+      tablesReady: false,
+      missingTables: ['parent_profiles', 'orders', 'experiences', 'media_blobs'],
+      bucketName: cfg.bucket,
+      bucketExists: false,
+      bucketIsPrivate: false,
+      issues,
+    };
+  }
+
+  const client = createClient(cfg.url, cfg.secretKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+
+  const requiredTables: Array<{ name: string; columns: string }> = [
+    { name: 'parent_profiles', columns: 'profile_key_hash, child_json, prepaid_credits, updated_at' },
+    { name: 'orders', columns: 'id, profile_key_hash, product_id, offer_id, payment_status, draft_payload_json' },
+    {
+      name: 'experiences',
+      columns:
+        'id, access_token, profile_key_hash, title_ar, child_json, story_pages_json, page_scene_urls_json, page_audio_urls_json, created_at',
+    },
+    { name: 'media_blobs', columns: 'filename, mime_type, data_base64' },
+  ];
+  const missingTables: string[] = [];
+  let reachable = false;
+
+  for (const table of requiredTables) {
+    const { error } = await client.from(table.name).select(table.columns).limit(1);
+    if (!error) {
+      reachable = true;
+    } else {
+      const msg = error.message || '';
+      if (/fetch failed|ENOTFOUND|ECONNREFUSED|network/i.test(msg)) {
+        issues.push(`تعذّر الاتصال بخادم Supabase: ${msg}`);
+        break;
+      }
+      reachable = true;
+      missingTables.push(table.name);
+      issues.push(`الجدول ${table.name} غير جاهز (${msg}) — تأكد من تنفيذ supabase/schema.sql في SQL Editor.`);
+    }
+  }
+
+  let bucketExists = false;
+  let bucketIsPrivate = false;
+  if (reachable) {
+    const { data: bucketData, error: bucketErr } = await client.storage.getBucket(cfg.bucket);
+    if (bucketErr || !bucketData) {
+      issues.push(
+        `حاوية التخزين الخاصة «${cfg.bucket}» غير موجودة بعد في Supabase Storage (أنشئها كـ Private).`,
+      );
+    } else {
+      bucketExists = true;
+      bucketIsPrivate = bucketData.public === false;
+      if (!bucketIsPrivate) {
+        issues.push(`تحذير خصوصية: الحاوية «${cfg.bucket}» مضبوطة كـ Public ويجب تحويلها إلى Private فوراً.`);
+      }
+    }
+  }
+
+  const tablesReady = reachable && missingTables.length === 0;
+  if (tablesReady && supabaseSchemaStatus === 'missing_tables') {
+    supabaseSchemaStatus = 'ready';
+    supabaseSchemaCheckedAt = Date.now();
+    await closeDatabase();
+  } else if (reachable) {
+    supabaseSchemaStatus = tablesReady ? 'ready' : 'missing_tables';
+    supabaseSchemaCheckedAt = Date.now();
+  }
+
+  return {
+    configured: true,
+    reachable,
+    tablesReady,
+    missingTables,
+    bucketName: cfg.bucket,
+    bucketExists,
+    bucketIsPrivate,
+    issues,
+  };
+}
+
+export function isMissingSupabaseTableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /could not find the table|PGRST205|relation .* does not exist|42P01|schema cache/i.test(
+    msg,
+  );
 }
 
 // ============================================================================
@@ -700,20 +921,137 @@ function createSqliteRepository(): StorageRepository {
 }
 
 // ============================================================================
-// Repository Lifecycle
+// Repository Lifecycle (with Graceful Fallback Before supabase/schema.sql Runs)
 // ============================================================================
+
+const SUPABASE_SCHEMA_RECHECK_MS = 15_000;
+const REQUIRED_SUPABASE_TABLES: Array<{ name: string; columns: string }> = [
+  { name: 'parent_profiles', columns: 'profile_key_hash, child_json, prepaid_credits, updated_at' },
+  { name: 'orders', columns: 'id, profile_key_hash, product_id, offer_id, payment_status, draft_payload_json' },
+  {
+    name: 'experiences',
+    columns:
+      'id, access_token, profile_key_hash, title_ar, child_json, story_pages_json, page_scene_urls_json, page_audio_urls_json, created_at',
+  },
+  { name: 'media_blobs', columns: 'filename, mime_type, data_base64' },
+];
 
 let repoInstance: StorageRepository | null = null;
 let initPromise: Promise<StorageRepository> | null = null;
+let supabaseSchemaStatus: 'unknown' | 'ready' | 'missing_tables' = 'unknown';
+let supabaseSchemaCheckedAt = 0;
+let loggedMissingSchemaWarning = false;
+
+async function probeSupabaseTablesReady(
+  supabaseUrl: string,
+  secretKey: string,
+): Promise<{ ready: boolean; missingTables: string[] }> {
+  const client = createClient(supabaseUrl, secretKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+  const missingTables: string[] = [];
+  for (const table of REQUIRED_SUPABASE_TABLES) {
+    const { error } = await client.from(table.name).select(table.columns).limit(1);
+    if (error) {
+      missingTables.push(table.name);
+    }
+  }
+  return { ready: missingTables.length === 0, missingTables };
+}
+
+function createHybridSchemaPendingRepository(
+  supabaseUrl: string,
+  secretKey: string,
+  bucketName: string,
+): StorageRepository {
+  const sqlite = createSqliteRepository();
+  const supaMedia = createSupabaseRepository(supabaseUrl, secretKey, bucketName);
+
+  return {
+    ...sqlite,
+    engine: 'sqlite_local',
+
+    async init() {
+      await sqlite.init();
+      // Keep the Private Supabase Storage bucket initialized for media uploads
+      await supaMedia.init().catch(() => undefined);
+    },
+
+    async close() {
+      await sqlite.close();
+      await supaMedia.close();
+    },
+
+    async saveMedia(filename, mimeType, buffer) {
+      try {
+        await supaMedia.saveMedia(filename, mimeType, buffer);
+        return;
+      } catch {
+        // Fallback cleanly to SQLite media_blobs if Storage upload is unavailable
+      }
+      await sqlite.saveMedia(filename, mimeType, buffer);
+    },
+
+    async getMedia(filename) {
+      const fromStorage = await supaMedia.getMedia(filename).catch(() => null);
+      if (fromStorage) return fromStorage;
+      return sqlite.getMedia(filename);
+    },
+  };
+}
 
 async function getRepo(): Promise<StorageRepository> {
+  const supa = resolveSupabaseConfig();
+
+  // Periodically re-check if the user has now run supabase/schema.sql so we promote automatically
+  if (
+    supa.configured &&
+    supabaseSchemaStatus === 'missing_tables' &&
+    Date.now() - supabaseSchemaCheckedAt >= SUPABASE_SCHEMA_RECHECK_MS
+  ) {
+    supabaseSchemaCheckedAt = Date.now();
+    const probe = await probeSupabaseTablesReady(supa.url, supa.secretKey).catch(() => ({
+      ready: false,
+      missingTables: REQUIRED_SUPABASE_TABLES.map((t) => t.name),
+    }));
+    if (probe.ready) {
+      supabaseSchemaStatus = 'ready';
+      loggedMissingSchemaWarning = false;
+      await closeDatabase();
+    }
+  }
+
   if (repoInstance && initPromise) {
     return initPromise;
   }
-  const supa = resolveSupabaseConfig();
-  const repo = supa.configured
-    ? createSupabaseRepository(supa.url, supa.secretKey, supa.bucket)
-    : createSqliteRepository();
+
+  let repo: StorageRepository;
+  if (supa.configured) {
+    const probe = await probeSupabaseTablesReady(supa.url, supa.secretKey).catch(() => ({
+      ready: false,
+      missingTables: REQUIRED_SUPABASE_TABLES.map((t) => t.name),
+    }));
+    supabaseSchemaCheckedAt = Date.now();
+    if (probe.ready) {
+      supabaseSchemaStatus = 'ready';
+      loggedMissingSchemaWarning = false;
+      repo = createSupabaseRepository(supa.url, supa.secretKey, supa.bucket);
+    } else {
+      supabaseSchemaStatus = 'missing_tables';
+      if (!loggedMissingSchemaWarning) {
+        loggedMissingSchemaWarning = true;
+        console.warn(
+          `[Supabase] Tables not found yet (${probe.missingTables.join(', ')}). ` +
+            'Serving requests via temporary local SQLite fallback while keeping Private Supabase Storage active. ' +
+            'Run supabase/schema.sql in Supabase SQL Editor to activate live Supabase tables automatically.',
+        );
+      }
+      repo = createHybridSchemaPendingRepository(supa.url, supa.secretKey, supa.bucket);
+    }
+  } else {
+    supabaseSchemaStatus = 'unknown';
+    repo = createSqliteRepository();
+  }
 
   repoInstance = repo;
   initPromise = repo
@@ -730,12 +1068,20 @@ async function getRepo(): Promise<StorageRepository> {
 export function getStorageRuntimeInfo(): StorageRuntimeInfo {
   const supa = resolveSupabaseConfig();
   const hasExplicitVolume = Boolean((process.env.DATA_DIR ?? '').trim());
+  const schemaPending = supa.configured && supabaseSchemaStatus === 'missing_tables';
+  const usingLiveSupabaseTables = supa.configured && !schemaPending;
+  const schemaPendingNote = schemaPending
+    ? `تم الاتصال بمشروع Supabase وحاوية «${supa.bucket}» الخاصة بنجاح، لكن الجداول الأربعة غير منشأة بعد؛ يعمل التطبيق مؤقتاً بالتخزين المحلي دون تعطل حتى تنفيذ supabase/schema.sql في Supabase SQL Editor.`
+    : supa.configNote;
+
   return {
-    engine: supa.configured ? 'supabase' : 'sqlite_local',
-    isDurableForCloudRun: supa.configured || hasExplicitVolume,
+    engine: usingLiveSupabaseTables ? 'supabase' : 'sqlite_local',
+    isDurableForCloudRun: usingLiveSupabaseTables || hasExplicitVolume,
     mediaStoredInDatabase: true,
     supabaseConfigured: supa.configured,
-    ...(supa.configNote ? { supabaseConfigNote: supa.configNote } : {}),
+    ...(supa.configured ? { supabaseSchemaReady: !schemaPending } : {}),
+    mediaBucket: supa.bucket,
+    ...(schemaPendingNote ? { supabaseConfigNote: schemaPendingNote } : {}),
   };
 }
 
