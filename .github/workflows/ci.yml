@@ -48,7 +48,28 @@ jobs:
   supabase-live:
     if: github.event_name == 'workflow_dispatch' && inputs.run_supabase_live == 'true'
     runs-on: ubuntu-latest
+    # Repository Actions secrets are available here. If using Environment secrets,
+    # attach that Environment to this job (or move the values to Repository secrets).
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+      SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY || secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SUPABASE_MEDIA_BUCKET: ${{ secrets.SUPABASE_MEDIA_BUCKET || vars.SUPABASE_MEDIA_BUCKET || 'hikaya-media' }}
+      MEDIA_SIGNING_SECRET: ${{ secrets.MEDIA_SIGNING_SECRET }}
     steps:
+      - name: Validate required Supabase configuration (without printing secrets)
+        shell: bash
+        run: |
+          missing=0
+          for name in SUPABASE_URL SUPABASE_SECRET_KEY MEDIA_SIGNING_SECRET; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error title=Missing GitHub Actions value::$name is empty in the supabase-live job."
+              missing=1
+            fi
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            echo "::error::Use exact names under Settings > Secrets and variables > Actions. URL may be a Repository variable; the secret key and MEDIA_SIGNING_SECRET must be Actions secrets. Environment-level secrets require attaching that Environment to this job."
+            exit 1
+          fi
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -66,9 +87,4 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Run live Supabase end-to-end verification
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          SUPABASE_MEDIA_BUCKET: ${{ secrets.SUPABASE_MEDIA_BUCKET || 'hikaya-media' }}
-          MEDIA_SIGNING_SECRET: ${{ secrets.MEDIA_SIGNING_SECRET }}
         run: bun run test:supabase-live
