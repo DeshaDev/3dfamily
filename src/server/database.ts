@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
-import { Pool } from 'pg';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   ChildProfile,
   CustomGameScenario,
@@ -58,15 +58,22 @@ export interface StoredMediaBlob {
 }
 
 export interface StorageRuntimeInfo {
-  engine: 'postgresql' | 'sqlite_local';
+  engine: 'supabase' | 'sqlite_local';
   isDurableForCloudRun: boolean;
   mediaStoredInDatabase: boolean;
+  supabaseConfigured: boolean;
+  supabaseConfigNote?: string;
 }
 
 export interface RedactedExperienceSummary
   extends Omit<PurchasedExperience, 'accessToken' | 'shareUrlPath' | 'profileKey'> {
   accessToken?: undefined;
   shareUrlPath?: undefined;
+}
+
+export interface ExperienceAuthCredentials {
+  token?: string;
+  profileKey?: string;
 }
 
 const SAFE_MEDIA_FILE_REGEX = /^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|wav)$/;
@@ -112,93 +119,299 @@ export function redactExperienceForList(exp: PurchasedExperience): RedactedExper
   return safe;
 }
 
+/**
+ * Validates that SUPABASE_URL is a genuine HTTPS Supabase URL (and not an accidentally pasted API key).
+ */
+export function isValidSupabaseUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (!parsed.hostname || parsed.hostname.length < 4) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSupabaseConfig(): {
+  url: string;
+  secretKey: string;
+  bucket: string;
+  configured: boolean;
+  configNote?: string;
+} {
+  const url = (process.env.SUPABASE_URL ?? '').trim();
+  const secretKey = (
+    process.env.SUPABASE_SECRET_KEY ??
+    process.env.SUPABASE_SERVICE_ROLE_KEY ??
+    ''
+  ).trim();
+  const rawBucket = (process.env.SUPABASE_MEDIA_BUCKET ?? 'hikaya-media').trim();
+  const bucket = /^[a-z0-9][a-z0-9-_]{1,61}$/.test(rawBucket) ? rawBucket : 'hikaya-media';
+
+  if (!url && !secretKey) {
+    return { url: '', secretKey: '', bucket, configured: false };
+  }
+  if (!isValidSupabaseUrl(url)) {
+    return {
+      url: '',
+      secretKey: '',
+      bucket,
+      configured: false,
+      configNote:
+        'SUPABASE_URL غير صالح؛ يجب أن يكون رابط مشروع Supabase مثل https://<project-ref>.supabase.co',
+    };
+  }
+  if (!secretKey) {
+    return {
+      url: '',
+      secretKey: '',
+      bucket,
+      configured: false,
+      configNote: 'SUPABASE_SECRET_KEY غير مضاف في Settings > Secrets.',
+    };
+  }
+  return { url, secretKey, bucket, configured: true };
+}
+
 // ============================================================================
-// Dual Storage Engine: PostgreSQL (via DATABASE_URL) OR out-of-repo SQLite
+// Repository Interface: Supabase (Production Cloud) OR Out-of-Repo SQLite (Dev)
 // ============================================================================
 
-type SqlParam = string | number | Buffer | Uint8Array | null;
-
-interface DbAdapter {
-  engine: 'postgresql' | 'sqlite_local';
+interface StorageRepository {
+  engine: 'supabase' | 'sqlite_local';
   init(): Promise<void>;
-  get(sql: string, params?: SqlParam[]): Promise<Record<string, unknown> | undefined>;
-  all(sql: string, params?: SqlParam[]): Promise<Record<string, unknown>[]>;
-  run(sql: string, params?: SqlParam[]): Promise<void>;
   close(): Promise<void>;
+
+  saveMedia(filename: string, mimeType: string, buffer: Buffer): Promise<void>;
+  getMedia(filename: string): Promise<StoredMediaBlob | null>;
+
+  getParentProfileRow(profileKeyHash: string): Promise<Record<string, unknown> | null>;
+  upsertParentProfileRow(row: {
+    profile_key_hash: string;
+    child_json: string;
+    prepaid_credits: number;
+    updated_at: string;
+  }): Promise<void>;
+
+  insertOrderRow(row: Record<string, unknown>): Promise<void>;
+  updateOrderStripeSessionRow(orderId: string, stripeSessionId: string): Promise<void>;
+  markOrderFulfilledRow(orderId: string, experienceId: string, paidAt: string): Promise<void>;
+  getOrderByStripeSessionRow(stripeSessionId: string): Promise<Record<string, unknown> | null>;
+  getOrderByIdRow(orderId: string): Promise<Record<string, unknown> | null>;
+
+  insertExperienceRow(row: Record<string, unknown>): Promise<void>;
+  getExperienceRowById(id: string): Promise<Record<string, unknown> | null>;
+  listExperienceRowsByProfileHash(profileKeyHash: string): Promise<Record<string, unknown>[]>;
+  updateExperienceRow(id: string, fields: Record<string, unknown>): Promise<void>;
 }
 
-function toPgPlaceholders(sql: string): string {
-  let idx = 0;
-  return sql.replace(/\?/g, () => `$${++idx}`);
+// ============================================================================
+// 1) Supabase Repository (@supabase/supabase-js + Private Storage Bucket)
+// ============================================================================
+
+export function createSupabaseRepository(
+  supabaseUrl: string,
+  secretKey: string,
+  bucketName: string,
+  injectedClient?: SupabaseClient,
+): StorageRepository {
+  const client: SupabaseClient =
+    injectedClient ??
+    createClient(supabaseUrl, secretKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    });
+
+  let bucketReady = false;
+
+  async function ensurePrivateBucket(): Promise<boolean> {
+    if (bucketReady) return true;
+    try {
+      const { error } = await client.storage.createBucket(bucketName, {
+        public: false,
+        fileSizeLimit: 10 * 1024 * 1024,
+      });
+      if (!error || /already exists|duplicate/i.test(error.message ?? '')) {
+        bucketReady = true;
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  return {
+    engine: 'supabase',
+
+    async init() {
+      // Best-effort ensure private media bucket exists; tables are created via supabase/schema.sql
+      await ensurePrivateBucket();
+    },
+
+    async close() {
+      // Supabase HTTP client has no persistent socket pool to close
+    },
+
+    async saveMedia(filename, mimeType, buffer) {
+      const hasBucket = await ensurePrivateBucket();
+      if (hasBucket) {
+        const { error } = await client.storage.from(bucketName).upload(filename, buffer, {
+          contentType: mimeType,
+          upsert: true,
+        });
+        if (!error) return;
+      }
+
+      // Automatic fallback to Supabase media_blobs table if storage bucket is unavailable
+      const { error: dbError } = await client.from('media_blobs').upsert(
+        {
+          filename,
+          mime_type: mimeType,
+          data_base64: buffer.toString('base64'),
+          created_at: new Date().toISOString(),
+        },
+        { onConflict: 'filename' },
+      );
+      if (dbError) {
+        throw new Error(`Supabase media upload failed: ${dbError.message}`);
+      }
+    },
+
+    async getMedia(filename) {
+      const ext = path.extname(filename).slice(1).toLowerCase();
+      const fallbackMime = MIME_BY_EXT[ext] ?? 'application/octet-stream';
+
+      // 1) Try private Supabase Storage bucket first
+      try {
+        const { data, error } = await client.storage.from(bucketName).download(filename);
+        if (!error && data) {
+          const buf = Buffer.from(await data.arrayBuffer());
+          return {
+            filename,
+            mimeType: data.type || fallbackMime,
+            data: buf,
+          };
+        }
+      } catch {
+        // Fall through to media_blobs table check
+      }
+
+      // 2) Fallback check in media_blobs table
+      const { data: row, error: tableError } = await client
+        .from('media_blobs')
+        .select('filename, mime_type, data_base64')
+        .eq('filename', filename)
+        .maybeSingle();
+
+      if (tableError || !row || !row.data_base64) return null;
+      return {
+        filename: String(row.filename),
+        mimeType: String(row.mime_type || fallbackMime),
+        data: Buffer.from(String(row.data_base64), 'base64'),
+      };
+    },
+
+    async getParentProfileRow(profileKeyHash) {
+      const { data, error } = await client
+        .from('parent_profiles')
+        .select('profile_key_hash, child_json, prepaid_credits, updated_at')
+        .eq('profile_key_hash', profileKeyHash)
+        .maybeSingle();
+      if (error) throw new Error(`Supabase getParentProfile failed: ${error.message}`);
+      return (data as Record<string, unknown> | null) ?? null;
+    },
+
+    async upsertParentProfileRow(row) {
+      const { error } = await client
+        .from('parent_profiles')
+        .upsert(row, { onConflict: 'profile_key_hash' });
+      if (error) throw new Error(`Supabase upsertParentProfile failed: ${error.message}`);
+    },
+
+    async insertOrderRow(row) {
+      const { error } = await client.from('orders').insert(row);
+      if (error) throw new Error(`Supabase insertOrder failed: ${error.message}`);
+    },
+
+    async updateOrderStripeSessionRow(orderId, stripeSessionId) {
+      const { error } = await client
+        .from('orders')
+        .update({ stripe_session_id: stripeSessionId })
+        .eq('id', orderId);
+      if (error) throw new Error(`Supabase updateOrderStripeSession failed: ${error.message}`);
+    },
+
+    async markOrderFulfilledRow(orderId, experienceId, paidAt) {
+      const { error } = await client
+        .from('orders')
+        .update({ payment_status: 'paid', experience_id: experienceId, paid_at: paidAt })
+        .eq('id', orderId);
+      if (error) throw new Error(`Supabase markOrderFulfilled failed: ${error.message}`);
+    },
+
+    async getOrderByStripeSessionRow(stripeSessionId) {
+      const { data, error } = await client
+        .from('orders')
+        .select('*')
+        .eq('stripe_session_id', stripeSessionId)
+        .maybeSingle();
+      if (error) throw new Error(`Supabase getOrderByStripeSession failed: ${error.message}`);
+      return (data as Record<string, unknown> | null) ?? null;
+    },
+
+    async getOrderByIdRow(orderId) {
+      const { data, error } = await client
+        .from('orders')
+        .select('*')
+        .eq('id', orderId)
+        .maybeSingle();
+      if (error) throw new Error(`Supabase getOrderById failed: ${error.message}`);
+      return (data as Record<string, unknown> | null) ?? null;
+    },
+
+    async insertExperienceRow(row) {
+      const { error } = await client.from('experiences').insert(row);
+      if (error) throw new Error(`Supabase insertExperience failed: ${error.message}`);
+    },
+
+    async getExperienceRowById(id) {
+      const { data, error } = await client
+        .from('experiences')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+      if (error) throw new Error(`Supabase getExperienceById failed: ${error.message}`);
+      return (data as Record<string, unknown> | null) ?? null;
+    },
+
+    async listExperienceRowsByProfileHash(profileKeyHash) {
+      const { data, error } = await client
+        .from('experiences')
+        .select('*')
+        .eq('profile_key_hash', profileKeyHash)
+        .order('created_at', { ascending: false })
+        .limit(30);
+      if (error) throw new Error(`Supabase listExperiences failed: ${error.message}`);
+      return (data as Record<string, unknown>[] | null) ?? [];
+    },
+
+    async updateExperienceRow(id, fields) {
+      const { error } = await client.from('experiences').update(fields).eq('id', id);
+      if (error) throw new Error(`Supabase updateExperience failed: ${error.message}`);
+    },
+  };
 }
 
-const PG_SCHEMA_SQL = `
-  CREATE TABLE IF NOT EXISTS parent_profiles (
-    profile_key_hash TEXT PRIMARY KEY,
-    child_json TEXT NOT NULL,
-    prepaid_credits INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS orders (
-    id TEXT PRIMARY KEY,
-    profile_key_hash TEXT NOT NULL,
-    product_id TEXT NOT NULL,
-    offer_id TEXT NOT NULL,
-    currency TEXT NOT NULL,
-    amount_minor INTEGER NOT NULL,
-    amount_formatted TEXT NOT NULL,
-    payment_provider TEXT NOT NULL,
-    payment_status TEXT NOT NULL,
-    stripe_session_id TEXT,
-    experience_id TEXT,
-    draft_payload_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    paid_at TEXT
-  );
-
-  CREATE TABLE IF NOT EXISTS experiences (
-    id TEXT PRIMARY KEY,
-    access_token TEXT NOT NULL,
-    profile_key_hash TEXT NOT NULL,
-    order_id TEXT,
-    payment_status TEXT NOT NULL,
-    currency TEXT NOT NULL,
-    amount_formatted TEXT NOT NULL,
-    product_id TEXT NOT NULL,
-    offer_id TEXT NOT NULL,
-    includes_game INTEGER NOT NULL,
-    title_ar TEXT NOT NULL,
-    learning_goal_ar TEXT NOT NULL,
-    is_custom_personalized INTEGER NOT NULL,
-    story_source TEXT NOT NULL DEFAULT 'template',
-    story_source_note_ar TEXT,
-    auto_generate_child_scenes INTEGER NOT NULL DEFAULT 0,
-    child_json TEXT NOT NULL,
-    story_pages_json TEXT NOT NULL,
-    custom_scenarios_json TEXT,
-    page_scene_urls_json TEXT NOT NULL,
-    page_audio_urls_json TEXT NOT NULL,
-    parent_summary_json TEXT NOT NULL,
-    completed_story INTEGER NOT NULL DEFAULT 0,
-    completed_game INTEGER NOT NULL DEFAULT 0,
-    game_score INTEGER,
-    game_max_score INTEGER,
-    chosen_branch TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS media_blobs (
-    filename TEXT PRIMARY KEY,
-    mime_type TEXT NOT NULL,
-    data BYTEA NOT NULL,
-    created_at TEXT NOT NULL
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_experiences_profile_hash ON experiences(profile_key_hash, created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_orders_stripe_session ON orders(stripe_session_id);
-`;
+// ============================================================================
+// 2) Out-of-Repo SQLite Repository (Local/Preview Fallback When Supabase Unset)
+// ============================================================================
 
 const SQLITE_SCHEMA_SQL = `
   PRAGMA journal_mode = WAL;
@@ -271,40 +484,24 @@ const SQLITE_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_orders_stripe_session ON orders(stripe_session_id);
 `;
 
-function createPostgresAdapter(databaseUrl: string): DbAdapter {
-  const isLocal =
-    databaseUrl.includes('localhost') ||
-    databaseUrl.includes('127.0.0.1') ||
-    databaseUrl.includes('/cloudsql/');
-  const pool = new Pool({
-    connectionString: databaseUrl,
-    max: 10,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 10_000,
-    ssl: isLocal ? false : { rejectUnauthorized: false },
-  });
-
-  return {
-    engine: 'postgresql',
-    async init() {
-      await pool.query(PG_SCHEMA_SQL);
-    },
-    async get(sql, params = []) {
-      const res = await pool.query(toPgPlaceholders(sql), params);
-      return (res.rows[0] as Record<string, unknown> | undefined) ?? undefined;
-    },
-    async all(sql, params = []) {
-      const res = await pool.query(toPgPlaceholders(sql), params);
-      return res.rows as Record<string, unknown>[];
-    },
-    async run(sql, params = []) {
-      await pool.query(toPgPlaceholders(sql), params);
-    },
-    async close() {
-      await pool.end();
-    },
-  };
-}
+const ALLOWED_EXPERIENCE_UPDATE_COLUMNS = new Set([
+  'completed_story',
+  'completed_game',
+  'game_score',
+  'game_max_score',
+  'chosen_branch',
+  'page_scene_urls_json',
+  'page_audio_urls_json',
+  'includes_game',
+  'offer_id',
+  'title_ar',
+  'story_pages_json',
+  'custom_scenarios_json',
+  'parent_summary_json',
+  'story_source',
+  'story_source_note_ar',
+  'updated_at',
+]);
 
 function resolveSqliteDir(): string {
   const configured = (process.env.DATA_DIR ?? '').trim();
@@ -315,7 +512,7 @@ function resolveSqliteDir(): string {
   return path.join(os.tmpdir(), 'hikaya-store-v2');
 }
 
-function createSqliteAdapter(): DbAdapter {
+function createSqliteRepository(): StorageRepository {
   const dataDir = resolveSqliteDir();
   fs.mkdirSync(dataDir, { recursive: true });
   const dbPath = path.join(dataDir, 'hikaya.db');
@@ -323,42 +520,207 @@ function createSqliteAdapter(): DbAdapter {
 
   return {
     engine: 'sqlite_local',
+
     async init() {
       db.exec(SQLITE_SCHEMA_SQL);
     },
-    async get(sql, params = []) {
-      const stmt = db.prepare(sql);
-      return stmt.get(...params) as Record<string, unknown> | undefined;
-    },
-    async all(sql, params = []) {
-      const stmt = db.prepare(sql);
-      return stmt.all(...params) as Record<string, unknown>[];
-    },
-    async run(sql, params = []) {
-      const stmt = db.prepare(sql);
-      stmt.run(...params);
-    },
+
     async close() {
       db.close();
+    },
+
+    async saveMedia(filename, mimeType, buffer) {
+      db.prepare(
+        `INSERT INTO media_blobs (filename, mime_type, data, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(filename) DO UPDATE SET mime_type = excluded.mime_type, data = excluded.data`,
+      ).run(filename, mimeType, buffer, new Date().toISOString());
+    },
+
+    async getMedia(filename) {
+      const row = db
+        .prepare('SELECT filename, mime_type, data FROM media_blobs WHERE filename = ?')
+        .get(filename) as Record<string, unknown> | undefined;
+      if (!row || !row.data) return null;
+      const raw = row.data;
+      const data = Buffer.isBuffer(raw)
+        ? raw
+        : raw instanceof Uint8Array
+          ? Buffer.from(raw)
+          : Buffer.from(String(raw), 'binary');
+      return {
+        filename: String(row.filename),
+        mimeType: String(row.mime_type),
+        data,
+      };
+    },
+
+    async getParentProfileRow(profileKeyHash) {
+      const row = db
+        .prepare(
+          'SELECT profile_key_hash, child_json, prepaid_credits, updated_at FROM parent_profiles WHERE profile_key_hash = ?',
+        )
+        .get(profileKeyHash) as Record<string, unknown> | undefined;
+      return row ?? null;
+    },
+
+    async upsertParentProfileRow(row) {
+      db.prepare(
+        `INSERT INTO parent_profiles (profile_key_hash, child_json, prepaid_credits, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(profile_key_hash) DO UPDATE SET
+           child_json = excluded.child_json,
+           prepaid_credits = excluded.prepaid_credits,
+           updated_at = excluded.updated_at`,
+      ).run(row.profile_key_hash, row.child_json, row.prepaid_credits, row.updated_at);
+    },
+
+    async insertOrderRow(row) {
+      db.prepare(
+        `INSERT INTO orders (
+          id, profile_key_hash, product_id, offer_id, currency, amount_minor, amount_formatted,
+          payment_provider, payment_status, stripe_session_id, experience_id, draft_payload_json,
+          created_at, paid_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        String(row.id),
+        String(row.profile_key_hash),
+        String(row.product_id),
+        String(row.offer_id),
+        String(row.currency),
+        Number(row.amount_minor),
+        String(row.amount_formatted),
+        String(row.payment_provider),
+        String(row.payment_status),
+        row.stripe_session_id ? String(row.stripe_session_id) : null,
+        row.experience_id ? String(row.experience_id) : null,
+        String(row.draft_payload_json),
+        String(row.created_at),
+        row.paid_at ? String(row.paid_at) : null,
+      );
+    },
+
+    async updateOrderStripeSessionRow(orderId, stripeSessionId) {
+      db.prepare('UPDATE orders SET stripe_session_id = ? WHERE id = ?').run(
+        stripeSessionId,
+        orderId,
+      );
+    },
+
+    async markOrderFulfilledRow(orderId, experienceId, paidAt) {
+      db.prepare(
+        "UPDATE orders SET payment_status = 'paid', experience_id = ?, paid_at = ? WHERE id = ?",
+      ).run(experienceId, paidAt, orderId);
+    },
+
+    async getOrderByStripeSessionRow(stripeSessionId) {
+      const row = db
+        .prepare('SELECT * FROM orders WHERE stripe_session_id = ?')
+        .get(stripeSessionId) as Record<string, unknown> | undefined;
+      return row ?? null;
+    },
+
+    async getOrderByIdRow(orderId) {
+      const row = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as
+        | Record<string, unknown>
+        | undefined;
+      return row ?? null;
+    },
+
+    async insertExperienceRow(row) {
+      db.prepare(
+        `INSERT INTO experiences (
+          id, access_token, profile_key_hash, order_id, payment_status, currency, amount_formatted,
+          product_id, offer_id, includes_game, title_ar, learning_goal_ar, is_custom_personalized,
+          story_source, story_source_note_ar, auto_generate_child_scenes,
+          child_json, story_pages_json, custom_scenarios_json, page_scene_urls_json,
+          page_audio_urls_json, parent_summary_json, completed_story, completed_game,
+          game_score, game_max_score, chosen_branch, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        String(row.id),
+        String(row.access_token),
+        String(row.profile_key_hash),
+        row.order_id ? String(row.order_id) : null,
+        String(row.payment_status),
+        String(row.currency),
+        String(row.amount_formatted),
+        String(row.product_id),
+        String(row.offer_id),
+        Number(row.includes_game),
+        String(row.title_ar),
+        String(row.learning_goal_ar),
+        Number(row.is_custom_personalized),
+        String(row.story_source),
+        row.story_source_note_ar ? String(row.story_source_note_ar) : null,
+        Number(row.auto_generate_child_scenes),
+        String(row.child_json),
+        String(row.story_pages_json),
+        row.custom_scenarios_json ? String(row.custom_scenarios_json) : null,
+        String(row.page_scene_urls_json),
+        String(row.page_audio_urls_json),
+        String(row.parent_summary_json),
+        Number(row.completed_story),
+        Number(row.completed_game),
+        typeof row.game_score === 'number' ? row.game_score : null,
+        typeof row.game_max_score === 'number' ? row.game_max_score : null,
+        row.chosen_branch ? String(row.chosen_branch) : null,
+        String(row.created_at),
+        String(row.updated_at),
+      );
+    },
+
+    async getExperienceRowById(id) {
+      const row = db.prepare('SELECT * FROM experiences WHERE id = ?').get(id) as
+        | Record<string, unknown>
+        | undefined;
+      return row ?? null;
+    },
+
+    async listExperienceRowsByProfileHash(profileKeyHash) {
+      return db
+        .prepare(
+          'SELECT * FROM experiences WHERE profile_key_hash = ? ORDER BY created_at DESC LIMIT 30',
+        )
+        .all(profileKeyHash) as Record<string, unknown>[];
+    },
+
+    async updateExperienceRow(id, fields) {
+      const entries = Object.entries(fields).filter(([col]) =>
+        ALLOWED_EXPERIENCE_UPDATE_COLUMNS.has(col),
+      );
+      if (entries.length === 0) return;
+      const setClause = entries.map(([col]) => `${col} = ?`).join(', ');
+      const values = entries.map(([, val]) =>
+        val === undefined ? null : (val as string | number | null),
+      );
+      db.prepare(`UPDATE experiences SET ${setClause} WHERE id = ?`).run(...values, id);
     },
   };
 }
 
-let adapterInstance: DbAdapter | null = null;
-let initPromise: Promise<DbAdapter> | null = null;
+// ============================================================================
+// Repository Lifecycle
+// ============================================================================
 
-async function getDb(): Promise<DbAdapter> {
-  if (adapterInstance && initPromise) {
+let repoInstance: StorageRepository | null = null;
+let initPromise: Promise<StorageRepository> | null = null;
+
+async function getRepo(): Promise<StorageRepository> {
+  if (repoInstance && initPromise) {
     return initPromise;
   }
-  const pgUrl = (process.env.DATABASE_URL ?? '').trim();
-  const adapter = pgUrl ? createPostgresAdapter(pgUrl) : createSqliteAdapter();
-  adapterInstance = adapter;
-  initPromise = adapter
+  const supa = resolveSupabaseConfig();
+  const repo = supa.configured
+    ? createSupabaseRepository(supa.url, supa.secretKey, supa.bucket)
+    : createSqliteRepository();
+
+  repoInstance = repo;
+  initPromise = repo
     .init()
-    .then(() => adapter)
+    .then(() => repo)
     .catch((err) => {
-      adapterInstance = null;
+      repoInstance = null;
       initPromise = null;
       throw err;
     });
@@ -366,26 +728,28 @@ async function getDb(): Promise<DbAdapter> {
 }
 
 export function getStorageRuntimeInfo(): StorageRuntimeInfo {
-  const hasPostgres = Boolean((process.env.DATABASE_URL ?? '').trim());
+  const supa = resolveSupabaseConfig();
   const hasExplicitVolume = Boolean((process.env.DATA_DIR ?? '').trim());
   return {
-    engine: hasPostgres ? 'postgresql' : 'sqlite_local',
-    isDurableForCloudRun: hasPostgres || hasExplicitVolume,
+    engine: supa.configured ? 'supabase' : 'sqlite_local',
+    isDurableForCloudRun: supa.configured || hasExplicitVolume,
     mediaStoredInDatabase: true,
+    supabaseConfigured: supa.configured,
+    ...(supa.configNote ? { supabaseConfigNote: supa.configNote } : {}),
   };
 }
 
 export async function closeDatabase(): Promise<void> {
-  if (adapterInstance) {
-    const active = adapterInstance;
-    adapterInstance = null;
+  if (repoInstance) {
+    const active = repoInstance;
+    repoInstance = null;
     initPromise = null;
     await active.close();
   }
 }
 
 // ============================================================================
-// Database-Backed Media Blob Storage (Survives Restarts & Multi-Instance)
+// Durable Media Storage (Supabase Private Bucket / Media Table OR SQLite Blob)
 // ============================================================================
 
 export async function saveMediaBuffer(
@@ -397,37 +761,16 @@ export async function saveMediaBuffer(
   const suffix = crypto.randomBytes(6).toString('hex');
   const filename = `${safePrefix}_${suffix}.${ext}`;
   const mimeType = MIME_BY_EXT[ext] ?? 'application/octet-stream';
-  const now = new Date().toISOString();
 
-  const db = await getDb();
-  await db.run(
-    `INSERT INTO media_blobs (filename, mime_type, data, created_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(filename) DO UPDATE SET mime_type = excluded.mime_type, data = excluded.data`,
-    [filename, mimeType, buffer, now],
-  );
+  const repo = await getRepo();
+  await repo.saveMedia(filename, mimeType, buffer);
   return `/api/media/${filename}`;
 }
 
 export async function getMediaBlob(filename: string): Promise<StoredMediaBlob | null> {
   if (!SAFE_MEDIA_FILE_REGEX.test(filename)) return null;
-  const db = await getDb();
-  const row = await db.get(
-    'SELECT filename, mime_type, data FROM media_blobs WHERE filename = ?',
-    [filename],
-  );
-  if (!row || !row.data) return null;
-  const raw = row.data;
-  const data = Buffer.isBuffer(raw)
-    ? raw
-    : raw instanceof Uint8Array
-      ? Buffer.from(raw)
-      : Buffer.from(String(raw), 'binary');
-  return {
-    filename: String(row.filename),
-    mimeType: String(row.mime_type),
-    data,
-  };
+  const repo = await getRepo();
+  return repo.getMedia(filename);
 }
 
 // ============================================================================
@@ -442,11 +785,8 @@ export async function getParentProfileByKey(profileKey: string): Promise<StoredP
 export async function getParentProfileByHash(
   profileKeyHash: string,
 ): Promise<StoredParentProfile | null> {
-  const db = await getDb();
-  const row = await db.get(
-    'SELECT profile_key_hash, child_json, prepaid_credits, updated_at FROM parent_profiles WHERE profile_key_hash = ?',
-    [profileKeyHash],
-  );
+  const repo = await getRepo();
+  const row = await repo.getParentProfileRow(profileKeyHash);
   if (!row) return null;
   return {
     profileKeyHash: String(row.profile_key_hash),
@@ -467,16 +807,13 @@ export async function upsertParentProfileByHash(
       ? Math.max(0, Math.floor(setCredits))
       : existing?.prepaidCredits ?? 0;
   const now = new Date().toISOString();
-  const db = await getDb();
-  await db.run(
-    `INSERT INTO parent_profiles (profile_key_hash, child_json, prepaid_credits, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(profile_key_hash) DO UPDATE SET
-       child_json = excluded.child_json,
-       prepaid_credits = excluded.prepaid_credits,
-       updated_at = excluded.updated_at`,
-    [profileKeyHash, JSON.stringify(child), nextCredits, now],
-  );
+  const repo = await getRepo();
+  await repo.upsertParentProfileRow({
+    profile_key_hash: profileKeyHash,
+    child_json: JSON.stringify(child),
+    prepaid_credits: nextCredits,
+    updated_at: now,
+  });
   return {
     profileKeyHash,
     child,
@@ -490,47 +827,36 @@ export async function upsertParentProfileByHash(
 // ============================================================================
 
 export async function createOrderRecord(order: StoredOrder): Promise<void> {
-  const db = await getDb();
-  await db.run(
-    `INSERT INTO orders (
-      id, profile_key_hash, product_id, offer_id, currency, amount_minor, amount_formatted,
-      payment_provider, payment_status, stripe_session_id, experience_id, draft_payload_json,
-      created_at, paid_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      order.id,
-      order.profileKeyHash,
-      order.productId,
-      order.offerId,
-      order.currency,
-      order.amountMinor,
-      order.amountFormatted,
-      order.paymentProvider,
-      order.paymentStatus,
-      order.stripeSessionId ?? null,
-      order.experienceId ?? null,
-      JSON.stringify(order.draftPayload),
-      order.createdAt,
-      order.paidAt ?? null,
-    ],
-  );
+  const repo = await getRepo();
+  await repo.insertOrderRow({
+    id: order.id,
+    profile_key_hash: order.profileKeyHash,
+    product_id: order.productId,
+    offer_id: order.offerId,
+    currency: order.currency,
+    amount_minor: order.amountMinor,
+    amount_formatted: order.amountFormatted,
+    payment_provider: order.paymentProvider,
+    payment_status: order.paymentStatus,
+    stripe_session_id: order.stripeSessionId ?? null,
+    experience_id: order.experienceId ?? null,
+    draft_payload_json: JSON.stringify(order.draftPayload),
+    created_at: order.createdAt,
+    paid_at: order.paidAt ?? null,
+  });
 }
 
 export async function updateOrderStripeSession(
   orderId: string,
   stripeSessionId: string,
 ): Promise<void> {
-  const db = await getDb();
-  await db.run('UPDATE orders SET stripe_session_id = ? WHERE id = ?', [stripeSessionId, orderId]);
+  const repo = await getRepo();
+  await repo.updateOrderStripeSessionRow(orderId, stripeSessionId);
 }
 
 export async function markOrderFulfilled(orderId: string, experienceId: string): Promise<void> {
-  const now = new Date().toISOString();
-  const db = await getDb();
-  await db.run(
-    "UPDATE orders SET payment_status = 'paid', experience_id = ?, paid_at = ? WHERE id = ?",
-    [experienceId, now, orderId],
-  );
+  const repo = await getRepo();
+  await repo.markOrderFulfilledRow(orderId, experienceId, new Date().toISOString());
 }
 
 function hydrateOrderRow(row: Record<string, unknown>): StoredOrder {
@@ -555,14 +881,14 @@ function hydrateOrderRow(row: Record<string, unknown>): StoredOrder {
 export async function getOrderByStripeSession(
   stripeSessionId: string,
 ): Promise<StoredOrder | null> {
-  const db = await getDb();
-  const row = await db.get('SELECT * FROM orders WHERE stripe_session_id = ?', [stripeSessionId]);
+  const repo = await getRepo();
+  const row = await repo.getOrderByStripeSessionRow(stripeSessionId);
   return row ? hydrateOrderRow(row) : null;
 }
 
 export async function getOrderById(orderId: string): Promise<StoredOrder | null> {
-  const db = await getDb();
-  const row = await db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
+  const repo = await getRepo();
+  const row = await repo.getOrderByIdRow(orderId);
   return row ? hydrateOrderRow(row) : null;
 }
 
@@ -627,60 +953,45 @@ export async function saveExperienceRecord(
   profileKeyHash: string,
 ): Promise<PurchasedExperience> {
   const now = new Date().toISOString();
-  const db = await getDb();
-  await db.run(
-    `INSERT INTO experiences (
-      id, access_token, profile_key_hash, order_id, payment_status, currency, amount_formatted,
-      product_id, offer_id, includes_game, title_ar, learning_goal_ar, is_custom_personalized,
-      story_source, story_source_note_ar, auto_generate_child_scenes,
-      child_json, story_pages_json, custom_scenarios_json, page_scene_urls_json,
-      page_audio_urls_json, parent_summary_json, completed_story, completed_game,
-      game_score, game_max_score, chosen_branch, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      exp.id,
-      exp.accessToken,
-      profileKeyHash,
-      exp.orderId ?? null,
-      exp.paymentStatus,
-      exp.currency,
-      exp.amountFormatted,
-      exp.productId,
-      exp.offerId,
-      exp.includesGame ? 1 : 0,
-      exp.titleAr,
-      exp.learningGoalAr,
-      exp.isCustomPersonalized ? 1 : 0,
-      exp.storySource ?? 'template',
-      exp.storySourceNoteAr ?? null,
-      exp.autoGenerateChildScenes ? 1 : 0,
-      JSON.stringify(exp.child),
-      JSON.stringify(exp.storyPages),
-      exp.customScenarios ? JSON.stringify(exp.customScenarios) : null,
-      JSON.stringify(exp.pageSceneUrls ?? {}),
-      JSON.stringify(exp.pageAudioUrls ?? {}),
-      JSON.stringify(exp.parentSummary),
-      exp.completedStory ? 1 : 0,
-      exp.completedGame ? 1 : 0,
-      typeof exp.gameScore === 'number' ? exp.gameScore : null,
-      typeof exp.gameMaxScore === 'number' ? exp.gameMaxScore : null,
-      exp.chosenStoryBranch ?? null,
-      exp.createdAt,
-      now,
-    ],
-  );
+  const repo = await getRepo();
+  await repo.insertExperienceRow({
+    id: exp.id,
+    access_token: exp.accessToken,
+    profile_key_hash: profileKeyHash,
+    order_id: exp.orderId ?? null,
+    payment_status: exp.paymentStatus,
+    currency: exp.currency,
+    amount_formatted: exp.amountFormatted,
+    product_id: exp.productId,
+    offer_id: exp.offerId,
+    includes_game: exp.includesGame ? 1 : 0,
+    title_ar: exp.titleAr,
+    learning_goal_ar: exp.learningGoalAr,
+    is_custom_personalized: exp.isCustomPersonalized ? 1 : 0,
+    story_source: exp.storySource ?? 'template',
+    story_source_note_ar: exp.storySourceNoteAr ?? null,
+    auto_generate_child_scenes: exp.autoGenerateChildScenes ? 1 : 0,
+    child_json: JSON.stringify(exp.child),
+    story_pages_json: JSON.stringify(exp.storyPages),
+    custom_scenarios_json: exp.customScenarios ? JSON.stringify(exp.customScenarios) : null,
+    page_scene_urls_json: JSON.stringify(exp.pageSceneUrls ?? {}),
+    page_audio_urls_json: JSON.stringify(exp.pageAudioUrls ?? {}),
+    parent_summary_json: JSON.stringify(exp.parentSummary),
+    completed_story: exp.completedStory ? 1 : 0,
+    completed_game: exp.completedGame ? 1 : 0,
+    game_score: typeof exp.gameScore === 'number' ? exp.gameScore : null,
+    game_max_score: typeof exp.gameMaxScore === 'number' ? exp.gameMaxScore : null,
+    chosen_branch: exp.chosenStoryBranch ?? null,
+    created_at: exp.createdAt,
+    updated_at: now,
+  });
   return exp;
 }
 
 export async function getExperienceByIdRaw(id: string): Promise<PurchasedExperience | null> {
-  const db = await getDb();
-  const row = await db.get('SELECT * FROM experiences WHERE id = ?', [id]);
+  const repo = await getRepo();
+  const row = await repo.getExperienceRowById(id);
   return row ? hydrateExperienceRow(row) : null;
-}
-
-export interface ExperienceAuthCredentials {
-  token?: string;
-  profileKey?: string;
 }
 
 /**
@@ -716,11 +1027,8 @@ export async function getExperienceAuthorized(
 export async function listRedactedExperiencesByProfileHash(
   profileKeyHash: string,
 ): Promise<RedactedExperienceSummary[]> {
-  const db = await getDb();
-  const rows = await db.all(
-    'SELECT * FROM experiences WHERE profile_key_hash = ? ORDER BY created_at DESC LIMIT 30',
-    [profileKeyHash],
-  );
+  const repo = await getRepo();
+  const rows = await repo.listExperienceRowsByProfileHash(profileKeyHash);
   return rows.map((row) => redactExperienceForList(hydrateExperienceRow(row)));
 }
 
@@ -748,22 +1056,15 @@ export async function updateExperienceProgress(
     typeof patch.gameMaxScore === 'number' ? patch.gameMaxScore : existing.gameMaxScore ?? null;
   const nextBranch = patch.chosenStoryBranch ?? existing.chosenStoryBranch ?? null;
 
-  const db = await getDb();
-  await db.run(
-    `UPDATE experiences
-     SET completed_story = ?, completed_game = ?, game_score = ?, game_max_score = ?,
-         chosen_branch = ?, updated_at = ?
-     WHERE id = ?`,
-    [
-      nextCompletedStory ? 1 : 0,
-      nextCompletedGame ? 1 : 0,
-      nextGameScore,
-      nextGameMax,
-      nextBranch,
-      now,
-      id,
-    ],
-  );
+  const repo = await getRepo();
+  await repo.updateExperienceRow(id, {
+    completed_story: nextCompletedStory ? 1 : 0,
+    completed_game: nextCompletedGame ? 1 : 0,
+    game_score: nextGameScore,
+    game_max_score: nextGameMax,
+    chosen_branch: nextBranch,
+    updated_at: now,
+  });
   return getExperienceByIdRaw(id);
 }
 
@@ -790,20 +1091,14 @@ export async function updateExperienceAssets(
     typeof patch.includesGame === 'boolean' ? patch.includesGame : existing.includesGame;
   const nextOfferId = patch.offerId ?? existing.offerId;
 
-  const db = await getDb();
-  await db.run(
-    `UPDATE experiences
-     SET page_scene_urls_json = ?, page_audio_urls_json = ?, includes_game = ?, offer_id = ?, updated_at = ?
-     WHERE id = ?`,
-    [
-      JSON.stringify(nextScenes),
-      JSON.stringify(nextAudio),
-      nextIncludesGame ? 1 : 0,
-      nextOfferId,
-      now,
-      id,
-    ],
-  );
+  const repo = await getRepo();
+  await repo.updateExperienceRow(id, {
+    page_scene_urls_json: JSON.stringify(nextScenes),
+    page_audio_urls_json: JSON.stringify(nextAudio),
+    includes_game: nextIncludesGame ? 1 : 0,
+    offer_id: nextOfferId,
+    updated_at: now,
+  });
   return getExperienceByIdRaw(id);
 }
 
@@ -822,22 +1117,17 @@ export async function replaceExperienceStoryContent(
   const existing = await getExperienceAuthorized(id, creds);
   if (!existing) return null;
   const now = new Date().toISOString();
-  const db = await getDb();
-  await db.run(
-    `UPDATE experiences
-     SET title_ar = ?, story_pages_json = ?, custom_scenarios_json = ?, parent_summary_json = ?,
-         story_source = ?, story_source_note_ar = ?, page_audio_urls_json = '{}', updated_at = ?
-     WHERE id = ?`,
-    [
-      patch.titleAr,
-      JSON.stringify(patch.storyPages),
-      patch.customScenarios ? JSON.stringify(patch.customScenarios) : null,
-      JSON.stringify(patch.parentSummary),
-      patch.storySource,
-      patch.storySourceNoteAr ?? null,
-      now,
-      id,
-    ],
-  );
+
+  const repo = await getRepo();
+  await repo.updateExperienceRow(id, {
+    title_ar: patch.titleAr,
+    story_pages_json: JSON.stringify(patch.storyPages),
+    custom_scenarios_json: patch.customScenarios ? JSON.stringify(patch.customScenarios) : null,
+    parent_summary_json: JSON.stringify(patch.parentSummary),
+    story_source: patch.storySource,
+    story_source_note_ar: patch.storySourceNoteAr ?? null,
+    page_audio_urls_json: '{}',
+    updated_at: now,
+  });
   return getExperienceByIdRaw(id);
 }

@@ -8,11 +8,19 @@ import type { AddressInfo } from 'node:net';
 // Isolate DB in a temporary directory BEFORE importing server/database
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hikaya-api-test-'));
 process.env.DATA_DIR = tempDir;
-delete process.env.DATABASE_URL;
+delete process.env.SUPABASE_URL;
+delete process.env.SUPABASE_SECRET_KEY;
+delete process.env.SUPABASE_SERVICE_ROLE_KEY;
 delete process.env.STRIPE_SECRET_KEY;
 
 const { createApiApp } = await import('../../server.ts');
-const { closeDatabase, saveMediaBuffer } = await import('./database.ts');
+const {
+  closeDatabase,
+  createSupabaseRepository,
+  isValidSupabaseUrl,
+  resolveSupabaseConfig,
+  saveMediaBuffer,
+} = await import('./database.ts');
 const { getProductById } = await import('../lib/storyProductEngine.ts');
 
 const VALID_OWNER_KEY = 'prof_a1b2c3d4e5f60718293a4b5c6d7e8f90';
@@ -245,3 +253,173 @@ test('checkout ownership, redacted profile listings, tokenized access, progress 
   const afterRestartBytes = Buffer.from(await afterRestartMediaRes.arrayBuffer());
   assert.deepEqual(afterRestartBytes, sampleWavBytes);
 });
+
+test('Supabase config rejects accidentally pasted publishable keys as URL and accepts valid https project URL', () => {
+  assert.equal(isValidSupabaseUrl('sb_publishable_example_not_a_url'), false);
+  assert.equal(isValidSupabaseUrl('https://abcdefghijklmno.supabase.co'), true);
+
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SECRET_KEY;
+  try {
+    process.env.SUPABASE_URL = 'sb_publishable_wrong_value';
+    process.env.SUPABASE_SECRET_KEY = 'sb_secret_dummy_test_value';
+    const invalidCfg = resolveSupabaseConfig();
+    assert.equal(invalidCfg.configured, false);
+    assert.ok(invalidCfg.configNote?.includes('SUPABASE_URL'));
+
+    process.env.SUPABASE_URL = 'https://abcdefghijklmno.supabase.co';
+    const validCfg = resolveSupabaseConfig();
+    assert.equal(validCfg.configured, true);
+    assert.equal(validCfg.bucket, 'hikaya-media');
+  } finally {
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SECRET_KEY;
+    else process.env.SUPABASE_SECRET_KEY = prevKey;
+  }
+});
+
+test('Supabase repository performs table CRUD and private Storage media upload/download with table fallback', async () => {
+  const tables: Record<string, Map<string, Record<string, unknown>>> = {
+    parent_profiles: new Map(),
+    orders: new Map(),
+    experiences: new Map(),
+    media_blobs: new Map(),
+  };
+  const bucketFiles = new Map<string, { data: Buffer; contentType: string }>();
+  let storageEnabled = true;
+
+  const mockClient = {
+    storage: {
+      createBucket: async () => ({ error: storageEnabled ? null : { message: 'storage disabled' } }),
+      from: () => ({
+        upload: async (file: string, buf: Buffer, opts?: { contentType?: string }) => {
+          if (!storageEnabled) return { error: { message: 'bucket unavailable' } };
+          bucketFiles.set(file, {
+            data: Buffer.from(buf),
+            contentType: opts?.contentType ?? 'application/octet-stream',
+          });
+          return { error: null };
+        },
+        download: async (file: string) => {
+          const hit = bucketFiles.get(file);
+          if (!hit) return { data: null, error: { message: 'not found' } };
+          return {
+            data: new Blob([new Uint8Array(hit.data)], { type: hit.contentType }),
+            error: null,
+          };
+        },
+      }),
+    },
+    from: (tableName: string) => {
+      const store = tables[tableName];
+      const pk =
+        tableName === 'parent_profiles'
+          ? 'profile_key_hash'
+          : tableName === 'media_blobs'
+            ? 'filename'
+            : 'id';
+
+      return {
+        upsert: async (row: Record<string, unknown>) => {
+          store.set(String(row[pk]), { ...row });
+          return { error: null };
+        },
+        insert: async (row: Record<string, unknown>) => {
+          store.set(String(row[pk]), { ...row });
+          return { error: null };
+        },
+        update: (fields: Record<string, unknown>) => ({
+          eq: async (col: string, val: unknown) => {
+            for (const [k, existing] of store.entries()) {
+              if (existing[col] === val) store.set(k, { ...existing, ...fields });
+            }
+            return { error: null };
+          },
+        }),
+        select: () => ({
+          eq: (col: string, val: unknown) => ({
+            maybeSingle: async () => {
+              for (const row of store.values()) {
+                if (row[col] === val) return { data: row, error: null };
+              }
+              return { data: null, error: null };
+            },
+            order: () => ({
+              limit: async () => {
+                const matched = [...store.values()].filter((r) => r[col] === val);
+                return { data: matched, error: null };
+              },
+            }),
+          }),
+        }),
+      };
+    },
+  };
+
+  const repo = createSupabaseRepository(
+    'https://demo.supabase.co',
+    'sb_secret_mock',
+    'hikaya-media',
+    mockClient as unknown as import('@supabase/supabase-js').SupabaseClient,
+  );
+  assert.equal(repo.engine, 'supabase');
+  await repo.init();
+
+  // 1) Parent profile upsert & fetch
+  await repo.upsertParentProfileRow({
+    profile_key_hash: 'hash_abc',
+    child_json: JSON.stringify({ name: 'سامي', age: 7 }),
+    prepaid_credits: 2,
+    updated_at: '2026-12-12T00:00:00.000Z',
+  });
+  const prof = await repo.getParentProfileRow('hash_abc');
+  assert.equal(prof?.prepaid_credits, 2);
+
+  // 2) Order insert & mark fulfilled
+  await repo.insertOrderRow({
+    id: 'ORD-1111',
+    profile_key_hash: 'hash_abc',
+    payment_status: 'pending',
+    stripe_session_id: 'cs_test_1',
+  });
+  await repo.markOrderFulfilledRow('ORD-1111', 'EXP-2222', '2026-12-12T00:01:00.000Z');
+  const order = await repo.getOrderByIdRow('ORD-1111');
+  assert.equal(order?.payment_status, 'paid');
+  assert.equal(order?.experience_id, 'EXP-2222');
+
+  // 3) Experience insert, update & list
+  await repo.insertExperienceRow({
+    id: 'EXP-2222',
+    profile_key_hash: 'hash_abc',
+    title_ar: 'مغامرة سامي',
+    completed_game: 0,
+  });
+  await repo.updateExperienceRow('EXP-2222', { completed_game: 1, game_score: 4 });
+  const expRow = await repo.getExperienceRowById('EXP-2222');
+  assert.equal(expRow?.completed_game, 1);
+  const listed = await repo.listExperienceRowsByProfileHash('hash_abc');
+  assert.equal(listed.length, 1);
+
+  // 4) Private Storage bucket media upload & download
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  await repo.saveMedia('scene_test.png', 'image/png', pngBytes);
+  const fetchedFromBucket = await repo.getMedia('scene_test.png');
+  assert.deepEqual(fetchedFromBucket?.data, pngBytes);
+  assert.equal(fetchedFromBucket?.mimeType, 'image/png');
+
+  // 5) Fallback to media_blobs table when Storage bucket is unavailable
+  storageEnabled = false;
+  const fallbackRepo = createSupabaseRepository(
+    'https://demo.supabase.co',
+    'sb_secret_mock',
+    'hikaya-media',
+    mockClient as unknown as import('@supabase/supabase-js').SupabaseClient,
+  );
+  const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVE', 'binary');
+  await fallbackRepo.saveMedia('audio_fallback.wav', 'audio/wav', wavBytes);
+  const fetchedFromTable = await fallbackRepo.getMedia('audio_fallback.wav');
+  assert.deepEqual(fetchedFromTable?.data, wavBytes);
+  assert.equal(fetchedFromTable?.mimeType, 'audio/wav');
+});
+
