@@ -48,6 +48,7 @@ jobs:
   supabase-live:
     if: github.event_name == 'workflow_dispatch' && inputs.run_supabase_live == 'true'
     runs-on: ubuntu-latest
+    environment: SUPABASE_URL
     # Repository Actions secrets are available here. If using Environment secrets,
     # attach that Environment to this job (or move the values to Repository secrets).
     env:
